@@ -88,25 +88,68 @@ void main() {
     EdgeInsets viewInsets = EdgeInsets.zero,
     Locale? locale,
     FirebaseSyncPreference? preference,
-  }) => tester.pumpWidget(
-    MaterialApp(
-      locale: locale,
-      localizationsDelegates: AppLocalizations.localizationsDelegates,
-      supportedLocales: AppLocalizations.supportedLocales,
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: TextScaler.linear(textScale),
-          viewInsets: viewInsets,
+  }) {
+    connections.now = tester.binding.clock.now;
+    return tester.pumpWidget(
+      MaterialApp(
+        locale: locale,
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(textScale),
+            viewInsets: viewInsets,
+          ),
+          child: child!,
         ),
-        child: child!,
+        home: StorageSyncPage(
+          service: service,
+          firebasePreference: preference ?? selection,
+        ),
       ),
-      home: StorageSyncPage(
-        service: service,
-        firebasePreference: preference ?? selection,
-      ),
-    ),
-  );
+    );
+  }
+
   Finder card(String provider) => find.byKey(ValueKey('storage-$provider'));
+  for (final waitingForSession in [true, false]) {
+    testWidgets(
+      'providers stay visible while loading (session=$waitingForSession)',
+      (tester) async {
+        final session = service.session;
+        service.initializing = waitingForSession;
+        if (waitingForSession) service.session = null;
+        connections.hasMetadata = false;
+        await tester.binding.setSurfaceSize(const Size(800, 1000));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await mount(tester);
+        await tester.pump();
+        for (final provider in StorageConnectionController.providers) {
+          expect(card(provider), findsOneWidget);
+          expect(
+            find.descendant(
+              of: card(provider),
+              matching: find.text('Loading...'),
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(card(provider));
+        }
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(find.text('Account and encryption'), findsNothing);
+        expect(connections.calls, isEmpty);
+
+        service.session = session;
+        service.initializing = false;
+        connections.hasMetadata = true;
+        service.notifyListeners();
+        await tester.pumpAndSettle();
+        expect(find.text('Loading...'), findsNothing);
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        expect(card('google_drive'), findsOneWidget);
+        expect(card('webdav'), findsOneWidget);
+      },
+    );
+  }
   testWidgets('shared settings entry follows provider name and icon changes', (
     tester,
   ) async {
@@ -399,38 +442,108 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Could not verify the code'), findsNothing);
-      expect(find.text('Send code'), findsOneWidget);
+      expect(find.text('Send code'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
       expect(connections.values['google_drive']!.enabled, true);
-      await tester.tap(find.text('Cancel'));
+      connections.failClear = false;
+      await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+      await tester.pumpAndSettle();
+      expect(connections.calls, [
+        'clear-code:dropbox',
+        'clear:dropbox',
+        'resume:dropbox',
+      ]);
+      expect(find.byType(AlertDialog), findsNothing);
       await tester.pumpAndSettle();
     },
   );
 
-  testWidgets(
-    'rejected retry code stays on verification after an interrupted clear',
-    (tester) async {
-      connections.values['dropbox'] = _connection(
-        'dropbox',
-        enabled: false,
-        state: 'clearing',
-      );
-      connections.rejectClearCode = true;
-      await mount(tester);
-      await tester.pumpAndSettle();
-      await menu(tester, 'dropbox', 'Clear synced data');
-      await tester.tap(find.text('Send code'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), '123456');
-      await tester.pump();
-      await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('Could not verify the code'), findsOneWidget);
-      expect(find.textContaining('Clearing did not finish'), findsNothing);
-      expect(find.byType(TextField), findsOneWidget);
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
-    },
-  );
+  for (final remoteClear in [false, true]) {
+    testWidgets(
+      'rejected retry code stays on verification (remote clear=$remoteClear)',
+      (tester) async {
+        connections.values['dropbox'] = _connection(
+          'dropbox',
+          enabled: false,
+          state: 'clearing',
+        );
+        connections.rejectClearCode = true;
+        connections.verificationGate = Completer<void>();
+        connections.rejectResume = true;
+        await mount(tester);
+        await tester.pumpAndSettle();
+        await menu(tester, 'dropbox', 'Clear synced data');
+        await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Send code'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+        await tester.pump();
+        if (remoteClear) {
+          connections.values['dropbox'] = _connection(
+            'dropbox',
+            state: 'clearing',
+            clearOperationId: 'another-device-operation',
+          );
+          connections.notifyListeners();
+        }
+        connections.verificationGate!.complete();
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Could not verify the code'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Clearing did not finish'), findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  testWidgets('late completion metadata keeps the visible Retry actionable', (
+    tester,
+  ) async {
+    connections.values['dropbox'] = _connection(
+      'dropbox',
+      enabled: false,
+      state: 'clearing',
+    );
+    await mount(tester);
+    await tester.pumpAndSettle();
+    await menu(tester, 'dropbox', 'Clear synced data');
+    connections.values['dropbox'] = _connection('dropbox');
+    connections.notifyListeners();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+    await tester.pumpAndSettle();
+    expect(connections.calls, ['resume:dropbox']);
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets('remote cleanup does not replace a code already being entered', (
+    tester,
+  ) async {
+    connections.values['dropbox'] = _connection('dropbox');
+    await mount(tester);
+    await tester.pumpAndSettle();
+    await menu(tester, 'dropbox', 'Clear synced data');
+    await tester.tap(find.text('Send code'));
+    await tester.pumpAndSettle();
+    connections.values['dropbox'] = _connection(
+      'dropbox',
+      enabled: false,
+      state: 'clearing',
+    );
+    connections.notifyListeners();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(TextField), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Retry'), findsNothing);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+  });
 
   testWidgets(
     'verification throttling explains waiting and keeps Cancel wording',
@@ -463,29 +576,156 @@ void main() {
   );
 
   testWidgets(
-    'unconfirmed verification offers a fresh code without blaming the user',
+    'ambiguous resume keeps Retry and allows explicit new-code fallback',
     (tester) async {
-      connections.values['dropbox'] = _connection('dropbox');
-      connections.uncertainClearCode = true;
-      await mount(tester);
+      connections.values['dropbox'] = _connection('dropbox', state: 'clearing');
+      connections.uncertainResume = true;
+      await tester.binding.setSurfaceSize(const Size(320, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await mount(tester, textScale: 1.8);
       await tester.pumpAndSettle();
       await menu(tester, 'dropbox', 'Clear synced data');
+      expect(find.text('Use a new code'), findsNothing);
+      await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
+      expect(find.text('Send code'), findsNothing);
+      expect(find.textContaining('Could not verify the code'), findsNothing);
+      expect(connections.calls, ['resume:dropbox']);
+      await tester.ensureVisible(find.text('Use a new code'));
+      await tester.pumpAndSettle();
+      expect(find.text('Use a new code').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Use a new code'));
+      await tester.pumpAndSettle();
+      expect(find.text('Send code'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Retry'), findsNothing);
+      expect(connections.calls, [
+        'resume:dropbox',
+      ]); // No automatic OTP or deletion.
       await tester.tap(find.text('Send code'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '123456');
       await tester.pump();
       await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining("We couldn't confirm whether clearing started"),
-        findsOneWidget,
-      );
-      expect(find.textContaining('Could not verify the code'), findsNothing);
-      expect(find.text('Send code'), findsOneWidget);
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(connections.calls, [
+        'resume:dropbox',
+        'clear-code:dropbox',
+        'clear:dropbox',
+      ]);
+      expect(tester.takeException(), isNull);
     },
   );
+
+  for (final accepted in [false, true]) {
+    testWidgets(
+      'new-code fallback respects challenge consumption (accepted=$accepted)',
+      (tester) async {
+        connections.values['dropbox'] = _connection('dropbox');
+        connections.uncertainClearCode = !accepted;
+        connections.failClear = accepted;
+        await mount(tester);
+        await tester.pumpAndSettle();
+        await menu(tester, 'dropbox', 'Clear synced data');
+        await tester.tap(find.text('Send code'));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 20));
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+        await tester.pumpAndSettle();
+        if (accepted) {
+          // A provider cleanup failure needs Retry, not another OTP choice.
+          expect(find.text('Use a new code'), findsNothing);
+          connections.uncertainResume = true;
+          await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text('Use a new code'));
+        await tester.pumpAndSettle();
+        expect(connections.calls, [
+          'clear-code:dropbox',
+          'clear:dropbox',
+          if (accepted) 'resume:dropbox',
+        ]);
+        if (!accepted) {
+          expect(
+            tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+            isNull,
+          );
+          expect(find.textContaining('Resend code in'), findsOneWidget);
+          await tester.pump(const Duration(seconds: 25));
+          expect(
+            tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+            isNull,
+          );
+          // The original cooldown expires; choosing fallback must not restart it.
+          await tester.pump(const Duration(seconds: 16));
+        }
+        await tester.tap(find.text('Send code'));
+        await tester.pumpAndSettle();
+        expect(connections.calls, [
+          'clear-code:dropbox',
+          'clear:dropbox',
+          if (accepted) 'resume:dropbox',
+          'clear-code:dropbox',
+        ]);
+        expect(find.byType(TextField), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  for (final afterResumeDenial in [false, true]) {
+    testWidgets(
+      'unconfirmed verification offers Retry (after resume denial=$afterResumeDenial)',
+      (tester) async {
+        connections.values['dropbox'] = _connection(
+          'dropbox',
+          state: afterResumeDenial ? 'clearing' : 'ready',
+        );
+        connections.uncertainClearCode = true;
+        connections.rejectResume = afterResumeDenial;
+        await mount(tester);
+        await tester.pumpAndSettle();
+        await menu(tester, 'dropbox', 'Clear synced data');
+        if (afterResumeDenial) {
+          await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+          await tester.pumpAndSettle();
+          expect(
+            find.text('This cleanup needs a new verification code.'),
+            findsOneWidget,
+          );
+        }
+        await tester.tap(find.text('Send code'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Clearing did not finish. Retry to continue.'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Could not verify the code'), findsNothing);
+        expect(find.text('Send code'), findsNothing);
+        expect(find.byType(TextField), findsNothing);
+        expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
+        connections.rejectResume = false;
+        await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(connections.calls, [
+          if (afterResumeDenial) 'resume:dropbox',
+          'clear-code:dropbox',
+          'clear:dropbox',
+          'resume:dropbox',
+        ]);
+      },
+    );
+  }
 
   for (final fails in [false, true]) {
     testWidgets(
@@ -586,6 +826,17 @@ void main() {
       }
       await mount(tester);
       await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: card('dropbox'),
+          matching: find.text(
+            busy
+                ? 'Clearing synced data…'
+                : 'Clearing unfinished · Tap to retry',
+          ),
+        ),
+        findsOneWidget,
+      );
       await menu(tester, 'dropbox', 'Sync details');
       final dialog = find.byType(AlertDialog);
       expect(
@@ -616,7 +867,8 @@ void main() {
       if (!busy) {
         await tester.tap(find.text('Retry'));
         await tester.pumpAndSettle();
-        expect(find.text('Send code'), findsOneWidget);
+        expect(find.text('Send code'), findsNothing);
+        expect(find.widgetWithText(FilledButton, 'Retry'), findsOneWidget);
         await tester.tap(find.text('Cancel'));
       } else {
         await tester.tap(find.text('Close'));
@@ -655,6 +907,144 @@ void main() {
       await tester.tap(cancel);
       await tester.pumpAndSettle();
       expect(connections.calls, ['clear-code:dropbox']);
+    });
+  }
+
+  testWidgets('reopening cleanup preserves the original resend deadline', (
+    tester,
+  ) async {
+    connections.values['dropbox'] = _connection('dropbox');
+    await mount(tester);
+    await tester.pumpAndSettle();
+    await menu(tester, 'dropbox', 'Clear synced data');
+    await tester.tap(find.text('Send code'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 30));
+    await menu(tester, 'dropbox', 'Clear synced data');
+    expect(
+      tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+      isNull,
+    );
+    expect(find.textContaining('Resend code in'), findsOneWidget);
+    expect(connections.calls, ['clear-code:dropbox']);
+    await tester.pump(const Duration(seconds: 31));
+    await tester.tap(find.text('Send code'));
+    await tester.pumpAndSettle();
+    expect(connections.calls, ['clear-code:dropbox', 'clear-code:dropbox']);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+  });
+
+  for (final disconnected in [false, true]) {
+    testWidgets(
+      'unavailable resume offers no OTP (disconnected=$disconnected)',
+      (tester) async {
+        connections.values['dropbox'] = _connection(
+          'dropbox',
+          state: 'clearing',
+        );
+        connections.unavailableResume = true;
+        await mount(tester);
+        await tester.pumpAndSettle();
+        await menu(tester, 'dropbox', 'Clear synced data');
+        if (disconnected) {
+          connections.values['dropbox'] = _connection(
+            'dropbox',
+            state: 'disconnected',
+          );
+        }
+        await tester.tap(find.widgetWithText(FilledButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(find.text('Use a new code'), findsNothing);
+        expect(find.text('Send code'), findsNothing);
+        expect(
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+          isNull,
+        );
+        expect(
+          find.text(
+            disconnected ? 'Reconnect this account to continue syncing.' : 'Sign in and approve or recover this device to connect storage.',
+          ),
+          findsOneWidget,
+        );
+        expect(connections.calls, ['resume:dropbox']);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  for (final disconnected in [false, true]) {
+    testWidgets(
+      'new begin shows recovery after access is lost (disconnected=$disconnected)',
+      (tester) async {
+        connections.values['dropbox'] = _connection('dropbox');
+        connections.unavailableClear = true;
+        connections.verificationGate = Completer<void>();
+        await mount(tester);
+        await tester.pumpAndSettle();
+        await menu(tester, 'dropbox', 'Clear synced data');
+        await tester.tap(find.text('Send code'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+        await tester.pump();
+        if (disconnected) {
+          connections.values['dropbox'] = _connection(
+            'dropbox',
+            state: 'disconnected',
+          );
+          connections.notifyListeners();
+        }
+        connections.verificationGate!.complete();
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Could not verify the code'), findsNothing);
+        expect(
+          find.text(
+            disconnected ? 'Reconnect this account to continue syncing.' : 'Sign in and approve or recover this device to connect storage.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(TextField), findsNothing);
+        expect(
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+          isNull,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  for (final failure in [
+    SyncProviderFailureKind.unavailable,
+    SyncProviderFailureKind.rateLimited,
+  ]) {
+    testWidgets('OTP failure displays its cooldown ($failure)', (tester) async {
+      connections.values['dropbox'] = _connection('dropbox');
+      connections.otpFailure = failure;
+      await mount(tester);
+      await tester.pumpAndSettle();
+      await menu(tester, 'dropbox', 'Clear synced data');
+      await tester.tap(find.text('Send code'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Resend code in'), findsOneWidget);
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      expect(connections.calls, ['clear-code:dropbox']);
+      connections.otpFailure = null;
+      await tester.pump(const Duration(seconds: 61));
+      await tester.tap(find.text('Send code'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(connections.calls, ['clear-code:dropbox', 'clear-code:dropbox']);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
     });
   }
 
@@ -1436,9 +1826,11 @@ StorageConnection _connection(
   String provider, {
   bool enabled = true,
   String state = 'ready',
+  String clearOperationId = '',
 }) => StorageConnection(
   provider: provider,
   libraryId: 'library',
+  clearOperationId: clearOperationId,
   accountLabel: '$provider account',
   encryptedCapability: 'encrypted',
   generation: 1,
@@ -1461,7 +1853,7 @@ class _Service extends ChangeNotifier implements ExternalSyncService {
   @override
   LibrarySyncSession? session;
   @override
-  bool get initializing => false;
+  bool initializing = false;
   @override
   SyncProviderFailureKind? get failure => null;
   @override
@@ -1487,6 +1879,8 @@ class _Session extends ChangeNotifier implements LibrarySyncSession {
 
 class _Connections extends ChangeNotifier
     implements StorageConnectionController {
+  @override
+  bool hasMetadata = true;
   final values = <String, StorageConnection>{};
   final states = <String, StorageConnectionAction>{};
   final recovery = <String>{};
@@ -1501,6 +1895,20 @@ class _Connections extends ChangeNotifier
   Completer<void>? clearGate;
   bool failClear = false;
   bool rejectClearCode = false;
+  bool unavailableClear = false;
+  SyncProviderFailureKind? otpFailure;
+  bool rejectResume = false;
+  bool uncertainResume = false;
+  bool unavailableResume = false;
+  @override
+  DateTime Function() now = DateTime.now;
+  final retryAt = <String, DateTime>{};
+  @override
+  int clearOtpRetrySeconds(String provider) {
+    final remaining = retryAt[provider]?.difference(now()).inMilliseconds ?? 0;
+    return remaining <= 0 ? 0 : (remaining / 1000).ceil();
+  }
+
   bool rateLimitVerification = false;
   Completer<void>? verificationGate;
   bool uncertainClearCode = false;
@@ -1547,6 +1955,8 @@ class _Connections extends ChangeNotifier
   @override
   Future<Map<String, dynamic>> requestClearOtp(String provider) async {
     calls.add('clear-code:$provider');
+    retryAt[provider] = now().add(const Duration(seconds: 60));
+    if (otpFailure != null) throw SyncProviderFailure(otpFailure!);
     return {'requestId': 'request'};
   }
 
@@ -1566,11 +1976,38 @@ class _Connections extends ChangeNotifier
     if (rateLimitVerification) {
       throw const SyncProviderFailure(SyncProviderFailureKind.rateLimited);
     }
-    if (rejectClearCode) throw StateError('Code rejected');
+    if (unavailableClear) {
+      throw const SyncProviderFailure(
+        SyncProviderFailureKind.reconnectRequired,
+      );
+    }
+    if (rejectClearCode) throw const StorageClearCodeRejected();
     if (uncertainClearCode) throw const StorageClearNotConfirmed();
+    retryAt.remove(provider);
+    values[provider] = _connection(provider, enabled: false, state: 'clearing');
     onProgress?.call(StorageClearStage.deleting);
     await clearGate?.future;
     if (failClear) throw StateError('Cleanup failed');
+  }
+
+  @override
+  Future<void> resumeSyncedDataClear(
+    String provider,
+    Future<void> Function() drain, {
+    void Function(StorageClearStage stage)? onProgress,
+  }) async {
+    calls.add('resume:$provider');
+    if (unavailableResume) {
+      throw const SyncProviderFailure(
+        SyncProviderFailureKind.reconnectRequired,
+      );
+    }
+    if (rejectResume) throw const StorageClearVerificationRequired();
+    if (uncertainResume) throw const StorageClearNotConfirmed();
+    onProgress?.call(StorageClearStage.deleting);
+    await clearGate?.future;
+    if (failClear) throw StateError('Cleanup failed');
+    values[provider] = _connection(provider, enabled: false);
   }
 
   @override

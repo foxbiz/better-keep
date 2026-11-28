@@ -14,6 +14,7 @@ class DriveHttpFixture {
   Duration readLatency = Duration.zero;
   final _sessions = <String, Map<String, dynamic>>{};
   int indexWrites = 0;
+  final deletionBatches = <List<String>>[];
   bool omitWriteVersions = false;
 
   Future<void> Function()? beforeUpload;
@@ -62,6 +63,36 @@ class DriveHttpFixture {
       });
     }
 
+    if (path == '/batch/drive/v3') {
+      expectSync(request.method, 'POST');
+      final boundary = request.headers['content-type']!.split('boundary=').last;
+      final parts = request.body.split('--$boundary');
+      final ids = <String>[];
+      final response = StringBuffer();
+      for (final part in parts.skip(1).take(parts.length - 2)) {
+        final id = RegExp(r'Content-ID: <([^>]+)>').firstMatch(part)!.group(1)!;
+        final path = RegExp(r'DELETE (\S+) HTTP/1.1')
+            .firstMatch(part)!
+            .group(1)!;
+        final fileId = Uri.parse(path).pathSegments.last;
+        ids.add(fileId);
+        final status = files.containsKey(fileId) ? 204 : 404;
+        files.remove(fileId);
+        metadata.remove(fileId);
+        response.write(
+          '--response_batch\r\nContent-Type: application/http\r\n'
+          'Content-ID: <response-$id>\r\n\r\nHTTP/1.1 $status Result\r\n\r\n\r\n',
+        );
+      }
+      expectSync(ids.length, inInclusiveRange(2, 100));
+      deletionBatches.add(ids);
+      response.write('--response_batch--\r\n');
+      return http.Response(
+        response.toString(),
+        200,
+        headers: {'content-type': 'multipart/mixed; boundary="response_batch"'},
+      );
+    }
     if (request.method == 'DELETE') {
       final id = request.url.pathSegments.last;
       files.remove(id);

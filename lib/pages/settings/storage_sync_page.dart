@@ -675,6 +675,11 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
         ]),
         builder: (context, _) {
           final session = _service.session;
+          final providersLoading =
+              _service.initializing ||
+              (session != null &&
+                  !session.connections.hasMetadata &&
+                  session.connections.metadataFailure == null);
           return RadioGroup<String>(
             groupValue: _firebase.selectedProvider,
             onChanged: (provider) {
@@ -716,10 +721,20 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                           : _restoreFirebaseDownloads,
                       radioEnabled: _firebase.firebaseAvailable,
                     ),
-                    if (session != null)
+                    if (session != null || providersLoading)
                       for (final provider
                           in StorageConnectionController.providers)
-                        _provider(session, provider),
+                        if (providersLoading)
+                          _tile(
+                            id: provider,
+                            title: _providers[provider]!.name,
+                            icon: _providers[provider]!.icon,
+                            subtitle: context.l10n.loading,
+                            selected: _firebase.selectedProvider == provider,
+                            radioEnabled: false,
+                          )
+                        else
+                          _provider(session!, provider),
                     if (_firebase.accountId != null)
                       _tile(
                         id: 'none',
@@ -733,7 +748,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                         selected: _firebase.selectedProvider == 'none',
                         onTap: _busy ? null : () => _select('none'),
                       ),
-                    if (_busy || _service.initializing)
+                    if (_busy || providersLoading)
                       const Padding(
                         padding: EdgeInsets.all(12),
                         child: LinearProgressIndicator(),
@@ -758,7 +773,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                         icon: const Icon(Icons.refresh),
                         label: Text(context.l10n.retry),
                       ),
-                    if (session == null)
+                    if (session == null && !providersLoading)
                       ListTile(
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 4,

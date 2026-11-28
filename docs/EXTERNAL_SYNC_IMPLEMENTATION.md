@@ -935,7 +935,7 @@ It sends a six-digit code to the verified Better Keep account email. The private
 challenge stores a hash, expires after ten minutes, permits five attempts, and has
 a one-minute resend cooldown. It is bound to the account, provider, connection
 generation, encryption library and current storage epoch. New callables are
-`requestStorageClearOtp`, `beginStorageClear`, and `finishStorageClear`; the first
+`requestStorageClearOtp`, `beginStorageClear`, `resumeStorageClear`, and `finishStorageClear`; the first
 uses the existing email configuration/secret. Deploy these before releasing this
 client, after explicit deployment approval.
 
@@ -946,7 +946,7 @@ target replica (including retired/queued work), then deletes only that library's
 and deletion runs directly on the client. Other accounts' libraries and local notes
 are not deleted. Existing provider refresh work must finish before clearing starts;
 only the clearing device may refresh credentials during cleanup. Interrupted cleanup
-remains paused and can be resumed with a fresh code. This operation permanently
+remains paused and resumes on the original device without another code. Resume revalidates the capability, device, operation id and epoch; another device needs a new OTP to take over. This operation permanently
 removes remote-only notes/media from the active library; export or download them first.
 Provider retention/trash policies can delay reclaimed space.
 
@@ -954,21 +954,61 @@ The dialog shows verification, waiting for target sync, deletion and finalizatio
 Once verification succeeds, Close/back dismisses the dialog without cancelling the account's
 cleanup; the provider card and Details show the ongoing or interrupted operation. Closing the
 app or signing out can still interrupt it. A late result never closes a different screen.
-An unconfirmed begin response triggers one bounded metadata refresh and asks for a fresh code,
+An unconfirmed begin response triggers one bounded metadata refresh and retains Retry,
 without claiming the code was invalid or starting deletion with an unacknowledged operation id.
-A rejected code does not mark an otherwise ready provider as needing reconnection.
+The dialog keeps its chosen operation stable across late metadata updates. A retained operation
+id and the server's completed-clear receipt make retries recognize completion even after a lost
+finish response and failed metadata reads, without deleting a newly populated epoch.
+Only ready connections accept completion receipts; a newer active clear is rejected,
+including when observed after either a receipt or a normal finish response. A new OTP
+attempt drops the prior operation id before begin, so an unsent begin cannot reuse old success.
+Missing resume endpoints (`not-found`/`unimplemented`) and explicit
+`clear_verification_required` operation denials offer a new OTP; transient
+network failures retain Retry. Generic account/device denials and retired
+connections show recovery guidance and disable cleanup actions instead of offering
+a code that cannot be sent.
+Browser CORS failures can hide a missing endpoint behind `internal`. Only after an
+ambiguous begin/resume failure does Retry mode offer Use a new code; the initial
+retry dialog and ordinary provider cleanup failures show Retry alone. The fallback
+only opens the verification flow; sending the OTP and
+starting a new clear still require explicit user actions. No generic network error
+automatically starts a new clear. The account-session controller retains the resend deadline across dialog reopen
+and fallback;
+only an acknowledged new begin clears it because resume does not consume a pending
+challenge. Remote clear metadata cannot turn a rejected code into a retry attempt.
+New begins return `clear_code_rejected` only after access and state checks;
+account/device/retired-state failures show recovery guidance even on the first
+attempt. A rejected code or request for new OTP verification does not mark a provider as
+needing reconnection, including during takeover or a finalization race. Network
+and actual access failures retain their provider error classification.
+OTP throttling returns the remaining `retryAfterMs`, including challenges created
+by another device or before app restart. Email failures retain the committed
+challenge and return its remaining cooldown. The client conservatively waits
+60 seconds after an ambiguous lost response, but does not wait after definitive
+access rejection. The dialog refreshes its countdown on send failures; an OTP
+request is never retried automatically. Deploy the updated clear callables first.
 Each verification/drain/finalization step has a 45-second bound; provider cleanup has a
 five-minute operation deadline that prevents late follow-up requests. After clearing starts, a failure leaves the connection
 in its retryable clearing state; late drain completion cannot start deletion. Drive
-validates each whole listing batch before up to four concurrent deletions, then re-lists;
+validates each whole listing batch before sending up to 100 deletes in one HTTP batch, validates every response id exactly once (including reordered parts), then re-lists;
 Dropbox submits only the library root via `delete_batch` and polls `delete_batch/check` at
 two-second intervals until every submitted entry succeeds or is already missing. Unknown,
 failed or incomplete job results never authorize completion. Dropbox batch write throttling
 retains its rate-limit classification and Retry-After delay; cleanup guidance asks for a manual
 retry rather than promising automatic sync. Details prioritizes cleanup status over generic
 sync failures and offers Retry when cleanup is interrupted.
-These changes are client-only, but release still requires the existing backend clear-selection
-transaction and rules to be deployed. Confirm that prerequisite before shipping the client.
+Deploy the **updated clear callables** before shipping the client:
+`requestStorageClearOtp` (`retryAfterMs`), `beginStorageClear` (`clear_code_rejected`
+versus access/state failures), and `resumeStorageClear`. Retain the completion-receipt
+support in `finishStorageClear`, the existing clear-selection transaction, and rules.
+An older begin callable reports a wrong code as generic `denied`, which the new
+client treats as recovery; an older OTP callable can report a retired state as
+`aborted`, which the new client treats as a cooldown. Both are UX regressions until
+the backend is updated. Do not roll those callables back while this client remains
+released without accounting for that compatibility gap.
+`storage-clear-e2e` runs in its own release-checks CI matrix job,
+using real UI/controller/backend transactions with synthetic identity/email/provider HTTP.
+Live-provider latency remains a separate qualification.
 
 Completion rotates a storage epoch and leaves this provider paused. The next explicit selection
 uses a namespace derived from the user's encryption key, provider, and epoch, plus

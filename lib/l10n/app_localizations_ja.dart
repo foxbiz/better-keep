@@ -3812,12 +3812,14 @@ class AppLocalizationsJa extends AppLocalizations {
       '大きなライブラリでは数分かかることがあります。この画面を閉じてBetter Keepを使い続けられます。削除が終わるまでアプリを開いたままにしてください。';
 
   @override
-  String get externalSyncClearUnconfirmed =>
-      '削除が開始されたか確認できませんでした。新しいコードを取得して再試行してください。';
-
-  @override
   String get externalSyncClearRateLimited => '数分待ってから、削除を再試行してください。';
 
   @override
   String get editNote => 'メモを編集';
+
+  @override
+  String get externalSyncClearVerificationRequired => 'この削除操作には新しい確認コードが必要です。';
+
+  @override
+  String get externalSyncClearUseNewCode => '新しいコードを使う';
 }

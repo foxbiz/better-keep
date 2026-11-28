@@ -444,13 +444,16 @@ export class EncryptedStorageConnectionService {
 			authorize(context, current, capability);
 			encrypted(current);
 			if (!["ready", "clearing"].includes(current.public.state))
-				throw new StorageConnectionError("busy");
+				throw new StorageConnectionError("reconnect_required");
 			const now = this.now();
 			if (
 				current.clearChallenge &&
 				now - current.clearChallenge.createdAt < 60000
 			)
-				throw new StorageConnectionError("busy");
+				throw new StorageConnectionError(
+					"busy",
+					Math.min(60000, current.clearChallenge.createdAt + 60000 - now),
+				);
 			const { code, challenge } = newClearChallenge(
 				current.public.generation,
 				current.public.libraryId,
@@ -459,7 +462,7 @@ export class EncryptedStorageConnectionService {
 			);
 			return {
 				next: { ...current, clearChallenge: challenge },
-				result: { code, requestId: challenge.id },
+				result: { code, requestId: challenge.id, retryAt: now + 60000 },
 			};
 		});
 	}
@@ -472,18 +475,19 @@ export class EncryptedStorageConnectionService {
 		const result = await this.repository.transact(context, (current) => {
 			authorize(context, current, capability);
 			encrypted(current);
+			if (!["ready", "clearing"].includes(current.public.state))
+				throw new StorageConnectionError("reconnect_required");
 			if (current.lease && current.lease.expiresAt > this.now())
 				throw new StorageConnectionError("busy");
 			const challenge = current.clearChallenge;
 			const epoch = current.public.storageEpoch ?? "";
 			if (
 				!challenge ||
-				!["ready", "clearing"].includes(current.public.state) ||
 				challenge.generation !== current.public.generation ||
 				challenge.libraryId !== current.public.libraryId ||
 				challenge.epoch !== epoch
 			)
-				throw new StorageConnectionError("denied");
+				throw new StorageConnectionError("clear_code_rejected");
 			if (!matchesClearCode(challenge, requestId, code, this.now())) {
 				return {
 					next: {
@@ -519,9 +523,40 @@ export class EncryptedStorageConnectionService {
 				result: { ok: true, operationId: operation.id },
 			};
 		});
-		if (!result.ok) throw new StorageConnectionError("denied");
+		if (!result.ok) throw new StorageConnectionError("clear_code_rejected");
 		return result;
 	}
+	resumeClear(
+		context: StorageConnectionContext,
+		capability: string,
+		operationId: string,
+	) {
+		return this.repository.transact(context, (current) => {
+			authorize(context, current, capability);
+			encrypted(current);
+			if (!["ready", "clearing"].includes(current.public.state))
+				throw new StorageConnectionError("reconnect_required");
+			// A receipt cannot acknowledge a newer active clear or a retired connection.
+			if (
+				current.public.state === "ready" &&
+				current.completedClear?.id === operationId &&
+				current.completedClear.deviceId === context.deviceId
+			) {
+				return { result: { operationId, completed: true } };
+			}
+			// An OTP authorizes this operation on this device, not future clears
+			// or takeover by another device. Keep that authorization across retries.
+			if (
+				current.public.state !== "clearing" ||
+				current.clearing?.id !== operationId ||
+				current.clearing.deviceId !== context.deviceId ||
+				current.clearing.epoch !== (current.public.storageEpoch ?? "")
+			)
+				throw new StorageConnectionError("clear_verification_required");
+			return { result: { operationId: current.clearing.id, completed: false } };
+		});
+	}
+
 	finishClear(
 		context: StorageConnectionContext,
 		capability: string,

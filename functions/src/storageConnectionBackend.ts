@@ -181,6 +181,8 @@ export async function sanitizedStorageAction<T>(
 		if (error instanceof StorageConnectionError) {
 			const code = {
 				denied: "permission-denied",
+				clear_verification_required: "permission-denied",
+				clear_code_rejected: "permission-denied",
 				busy: "aborted",
 				reconnect_required: "failed-precondition",
 				unavailable: "unavailable",
@@ -188,6 +190,9 @@ export async function sanitizedStorageAction<T>(
 			} as const;
 			throw new HttpsError(code[error.kind], error.message, {
 				reason: error.kind,
+				...(error.retryAfterMs !== undefined
+					? { retryAfterMs: error.retryAfterMs }
+					: {}),
 			});
 		}
 		throw new HttpsError("unavailable", "Storage connection is unavailable");
@@ -344,7 +349,7 @@ export const requestStorageClearOtp = onNonReviewCall(
 					"failed-precondition",
 					"A verified account email is required",
 				);
-			const { code, requestId } = await service.requestClear(
+			const { code, requestId, retryAt } = await service.requestClear(
 				context,
 				text(request.data.capability),
 			);
@@ -356,13 +361,22 @@ export const requestStorageClearOtp = onNonReviewCall(
 				securityNote:
 					"Data that exists only in this provider will be lost. Never share this code. Ignore this email if you did not request it.",
 			};
-			await sendEmail({
-				from: `"${process.env.EMAIL_NAME}" <${process.env.EMAIL_FROM}>`,
-				to: user.email,
-				subject: "Clear synced data verification - Better Keep",
-				html: generateOtpEmailHtml(config),
-				text: generateOtpEmailText(config),
-			});
+			try {
+				await sendEmail({
+					from: `"${process.env.EMAIL_NAME}" <${process.env.EMAIL_FROM}>`,
+					to: user.email,
+					subject: "Clear synced data verification - Better Keep",
+					html: generateOtpEmailHtml(config),
+					text: generateOtpEmailText(config),
+				});
+			} catch {
+				// The committed challenge still throttles sends even if email failed.
+				throw new StorageConnectionError(
+					"unavailable",
+					Math.max(0, retryAt - Date.now()),
+				);
+			}
+
 			return {
 				requestId,
 				email: user.email.replace(
@@ -375,6 +389,9 @@ export const requestStorageClearOtp = onNonReviewCall(
 );
 export const beginStorageClear = endpoint(["requestId", "code"], (c, d) =>
 	service.beginClear(c, text(d.capability), text(d.requestId), text(d.code)),
+);
+export const resumeStorageClear = endpoint(["operationId"], (c, d) =>
+	service.resumeClear(c, text(d.capability), text(d.operationId)),
 );
 export const finishStorageClear = endpoint(["operationId"], (c, d) =>
 	service.finishClear(c, text(d.capability), text(d.operationId)),

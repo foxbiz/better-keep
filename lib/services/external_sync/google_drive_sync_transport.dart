@@ -9,7 +9,6 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart' show listEquals;
 
-import '../bounded_async.dart';
 import 'file_sync_adapter.dart';
 import 'provider_http.dart';
 import 'sync_provider_adapter.dart';
@@ -97,13 +96,115 @@ class GoogleDriveSyncTransport
     throw const SyncProviderFailure(SyncProviderFailureKind.unavailable);
   }
 
-  Future<void> _deleteFiles(List<String> ids) =>
-      forEachBounded(ids, (id) async {
-        final response = await _request('DELETE', _fileUri(id));
-        if (response.statusCode != 204 && response.statusCode != 404) {
-          _fail(response);
-        }
-      }, concurrency: 4);
+  Future<void> _deleteFiles(List<String> ids) async {
+    if (ids.length == 1) {
+      final response = await _request('DELETE', _fileUri(ids.single));
+      if (response.statusCode != 204 && response.statusCode != 404) {
+        _fail(response);
+      }
+      return;
+    }
+    // Drive's appDataFolder is flat and shared by this app's account libraries.
+    // Delete only validated library IDs, in one HTTP request per listing page.
+    if (ids.isEmpty || ids.length > 100 || ids.toSet().length != ids.length) {
+      throw const FormatException('Invalid Drive deletion batch');
+    }
+    const boundary = 'betterkeep_delete_batch';
+    final body = StringBuffer();
+    for (var i = 0; i < ids.length; i++) {
+      body.write(
+        '--$boundary\r\n'
+        'Content-Type: application/http\r\n'
+        'Content-ID: <delete-$i>\r\n\r\n'
+        'DELETE ${_fileUri(ids[i]).path} HTTP/1.1\r\n\r\n',
+      );
+    }
+    body.write('--$boundary--\r\n');
+    final response = await _request(
+      'POST',
+      Uri.https('www.googleapis.com', '/batch/drive/v3'),
+      headers: {'Content-Type': 'multipart/mixed; boundary=$boundary'},
+      body: Uint8List.fromList(utf8.encode(body.toString())),
+    );
+    if (response.statusCode != 200) _fail(response);
+    final contentType = response.headers['content-type'] ?? '';
+    final match = RegExp(
+      r'^multipart/mixed\s*;\s*boundary=(?:"([^"\r\n]+)"|([^;\s]+))\s*$',
+      caseSensitive: false,
+    ).firstMatch(contentType);
+    final delimiter = match?.group(1) ?? match?.group(2);
+    if (delimiter == null || delimiter.length > 70) {
+      throw const FormatException('Invalid Drive batch boundary');
+    }
+    final parts = response.body.split('--$delimiter');
+    if (parts.first.trim().isNotEmpty ||
+        parts.last.trim() != '--' ||
+        parts.length != ids.length + 2) {
+      throw const FormatException('Incomplete Drive deletion batch');
+    }
+    // Validate every acknowledgement before handling errors or retrying auth.
+    final results = <int, http.Response>{};
+    for (var i = 0; i < ids.length; i++) {
+      final part = parts[i + 1];
+      final headerEnd = part.indexOf('\r\n\r\n');
+      if (headerEnd < 0) {
+        throw const FormatException('Invalid Drive batch part');
+      }
+      final headers = _batchHeaders(part.substring(0, headerEnd));
+      final contentId = RegExp(r'^<response-delete-([0-9]+)>$')
+          .firstMatch(headers['content-id'] ?? '');
+      final index = int.tryParse(contentId?.group(1) ?? '');
+      if (headers['content-type']?.split(';').first.trim().toLowerCase() !=
+              'application/http' ||
+          index == null ||
+          headers['content-id'] != '<response-delete-$index>' ||
+          index >= ids.length ||
+          results.containsKey(index)) {
+        throw const FormatException('Invalid Drive batch acknowledgement');
+      }
+      final message = part.substring(headerEnd + 4);
+      final statusEnd = message.indexOf('\r\n');
+      final status = statusEnd < 0
+          ? null
+          : RegExp(r'^HTTP/1\.[01] ([0-9]{3})(?: .*)?$')
+                .firstMatch(message.substring(0, statusEnd));
+      final responseHeaderEnd = message.indexOf('\r\n\r\n');
+      if (status == null || responseHeaderEnd < statusEnd) {
+        throw const FormatException('Invalid Drive batch response');
+      }
+      results[index] = http.Response(
+        message.substring(responseHeaderEnd + 4).trim(),
+        int.parse(status.group(1)!),
+        headers: _batchHeaders(message.substring(statusEnd, responseHeaderEnd)),
+      );
+    }
+    for (var i = 0; i < ids.length; i++) {
+      var result = results[i]!;
+      // An inner 401 bypasses ProviderHttp's outer-response auth refresh.
+      // Retry that id through its ordinary guarded request path exactly once.
+      if (result.statusCode == 401) {
+        result = await _request('DELETE', _fileUri(ids[i]));
+      }
+      if (result.statusCode != 204 && result.statusCode != 404) _fail(result);
+    }
+  }
+
+  static Map<String, String> _batchHeaders(String value) {
+    final result = <String, String>{};
+    for (final line in value.trim().split('\r\n')) {
+      if (line.isEmpty) continue;
+      final separator = line.indexOf(':');
+      if (separator < 1) {
+        throw const FormatException('Invalid Drive batch header');
+      }
+      final key = line.substring(0, separator).trim().toLowerCase();
+      if (result.containsKey(key)) {
+        throw const FormatException('Duplicate Drive batch header');
+      }
+      result[key] = line.substring(separator + 1).trim();
+    }
+    return result;
+  }
 
   String _remoteName(String name) {
     if (!RegExp(r'^(o-[0-9a-f]{64}|c-[0-9a-f]{64}\.json)$').hasMatch(name)) {

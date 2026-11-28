@@ -25,6 +25,7 @@ void main() {
   late FakeStorageAuthorization authorization;
   late List<String> calls;
   late bool current;
+  bool metadataOffline = false;
   late StorageBrokerCall invoke;
   late Future<void> Function(StorageDavAccess) probe;
   Map<String, dynamic> grant() => {
@@ -63,12 +64,17 @@ void main() {
   StorageConnectionController create({
     FirebaseSyncPreference? preference,
     http.Client Function()? client,
+    DateTime Function()? now,
   }) => StorageConnectionController(
+    now: now,
     cipher: cipher,
     deviceId: 'device',
     isCurrent: () => current,
     call: (n, d) => invoke(n, d),
-    readConnection: (provider) async => server[provider],
+    readConnection: (provider) async {
+      if (metadataOffline) throw TimeoutException('Metadata offline');
+      return server[provider];
+    },
     metadata: metadata.stream,
     launchAuthorization: (_) async => true,
     authorization: authorization,
@@ -79,6 +85,7 @@ void main() {
   setUp(() async {
     cipher = await SyncCipher.create('user', Uint8List(32));
     current = true;
+    metadataOffline = false;
     metadata = StreamController.broadcast(sync: true);
     server = {};
     records = {};
@@ -206,106 +213,626 @@ void main() {
     expect(requests, 2);
   });
 
+  for (final lostFinish in [false, true]) {
+    test(
+      'OTP rejection cannot delete; resume stays off (lost finish=$lostFinish)',
+      () async {
+        var deletes = 0;
+        var rejectDelete = true;
+        var finishes = 0;
+        var drained = false;
+        controller.dispose();
+        controller = create(
+          client: () => MockClient((request) async {
+            expect(drained, true);
+            expect(request.url.path, '/2/files/delete_batch');
+            deletes++;
+            return http.Response(
+              '{".tag":"complete","entries":[{".tag":"success"}]}',
+              rejectDelete ? 503 : 200,
+            );
+          }),
+        );
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        final base = invoke;
+        final operation = 'c' * 64;
+        invoke = (name, data) async {
+          if (name == 'requestStorageClearOtp') return {'requestId': 'request'};
+          if (name == 'beginStorageClear') {
+            if (data['code'] != '123456') {
+              throw FirebaseFunctionsException(
+                code: 'permission-denied',
+                message: 'Invalid code',
+                details: {'reason': 'clear_code_rejected'},
+              );
+            }
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': 'clearing',
+              'enabled': false,
+              'clearOperationId': operation,
+              'updatedAt': 10,
+            };
+            metadata.add(server);
+            return {'operationId': operation};
+          }
+          if (name == 'resumeStorageClear') {
+            expect(data['operationId'], operation);
+            expect(data.containsKey('code'), false);
+            return {'operationId': operation};
+          }
+          if (name == 'finishStorageClear') {
+            finishes++;
+            expect(deletes, 2);
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': 'ready',
+              'enabled': false,
+              'clearOperationId': '',
+              'storageEpoch': 'd' * 64,
+              'credentialVersion': 3,
+              'updatedAt': 20,
+            };
+            metadata.add(server);
+            if (lostFinish) throw TimeoutException('Lost finish response');
+            return {'success': true};
+          }
+          return base(name, data);
+        };
+        await controller.requestClearOtp('dropbox');
+        await expectLater(
+          controller.clearSyncedData('dropbox', 'request', '000000', () async {
+            drained = true;
+          }),
+          throwsA(isA<SyncProviderFailure>()),
+        );
+        expect(deletes, 0);
+        expect(controller.clearOtpRetrySeconds('dropbox'), greaterThan(0));
+        expect(drained, false);
+        expect(controller.errors, isEmpty);
+        await expectLater(
+          controller.clearSyncedData('dropbox', 'request', '123456', () async {
+            drained = true;
+          }),
+          throwsA(isA<SyncProviderFailure>()),
+        );
+        expect(deletes, 1);
+        expect(controller.clearOtpRetrySeconds('dropbox'), 0);
+        expect(finishes, 0);
+        expect(controller.connections['dropbox']!.state, 'clearing');
+        expect(controller.connections['dropbox']!.enabled, false);
+        expect(controller.adapters, isEmpty);
+        rejectDelete = false;
+        // Recreate the controller to prove no in-memory OTP grant is needed.
+        controller.dispose();
+        controller = create(
+          client: () => MockClient((request) async {
+            expect(drained, true);
+            deletes++;
+            return http.Response(
+              '{".tag":"complete","entries":[{".tag":"success"}]}',
+              200,
+            );
+          }),
+        );
+        metadata.add(server);
+        await controller.resumeSyncedDataClear('dropbox', () async {
+          drained = true;
+        });
+        expect(deletes, 2);
+        expect(finishes, 1);
+        expect(controller.connections['dropbox']!.enabled, false);
+        expect(
+          controller.connections['dropbox']!.replicaId,
+          'dropbox:1:${'d' * 64}',
+        );
+        expect(controller.adapters, isEmpty);
+      },
+    );
+  }
+
   test(
-    'OTP rejection cannot delete; verified clear drains sync and leaves it off',
+    'clear OTP cooldown is shared by callers and expires at its deadline',
     () async {
-      var deletes = 0;
-      var rejectDelete = true;
-      var finishes = 0;
-      var drained = false;
+      var time = DateTime.utc(2026);
       controller.dispose();
-      controller = create(
-        client: () => MockClient((request) async {
-          expect(drained, true);
-          expect(request.url.path, '/2/files/delete_batch');
-          deletes++;
-          return http.Response(
-            '{".tag":"complete","entries":[{".tag":"success"}]}',
-            rejectDelete ? 503 : 200,
-          );
-        }),
-      );
+      controller = create(now: () => time);
       await controller.prepareOAuth('dropbox');
       await controller.authorizeOAuth('dropbox');
-      final base = invoke;
-      final operation = 'c' * 64;
+      var requests = 0;
       invoke = (name, data) async {
-        if (name == 'requestStorageClearOtp') return {'requestId': 'request'};
-        if (name == 'beginStorageClear') {
-          if (data['code'] != '123456') {
-            throw FirebaseFunctionsException(
-              code: 'permission-denied',
-              message: 'Invalid code',
-            );
-          }
-          server['dropbox'] = {
-            ...server['dropbox']!,
-            'state': 'clearing',
-            'enabled': false,
-            'clearOperationId': operation,
-            'updatedAt': 10,
-          };
-          metadata.add(server);
-          return {'operationId': operation};
-        }
-        if (name == 'finishStorageClear') {
-          finishes++;
-          expect(deletes, 2);
-          server['dropbox'] = {
-            ...server['dropbox']!,
-            'state': 'ready',
-            'enabled': false,
-            'clearOperationId': '',
-            'storageEpoch': 'd' * 64,
-            'credentialVersion': 3,
-            'updatedAt': 20,
-          };
-          metadata.add(server);
-          return {'success': true};
-        }
-        return base(name, data);
+        expect(name, 'requestStorageClearOtp');
+        requests++;
+        return {'requestId': 'request'};
       };
       await controller.requestClearOtp('dropbox');
+      time = time.add(const Duration(seconds: 30));
+      expect(controller.clearOtpRetrySeconds('dropbox'), 30);
+      expect(controller.clearOtpRetrySeconds('webdav'), 0);
       await expectLater(
-        controller.clearSyncedData('dropbox', 'request', '000000', () async {
-          drained = true;
-        }),
+        controller.requestClearOtp('dropbox'),
         throwsA(isA<SyncProviderFailure>()),
       );
-      expect(deletes, 0);
-      expect(drained, false);
-      expect(controller.errors, isEmpty);
-      await expectLater(
-        controller.clearSyncedData('dropbox', 'request', '123456', () async {
-          drained = true;
-        }),
-        throwsA(isA<SyncProviderFailure>()),
-      );
-      expect(deletes, 1);
-      expect(finishes, 0);
-      expect(controller.connections['dropbox']!.state, 'clearing');
-      expect(controller.connections['dropbox']!.enabled, false);
-      expect(controller.adapters, isEmpty);
-      rejectDelete = false;
+      expect(requests, 1);
+      time = time.add(const Duration(seconds: 30));
       await controller.requestClearOtp('dropbox');
-      await controller.clearSyncedData(
-        'dropbox',
-        'request',
-        '123456',
-        () async {
-          drained = true;
-        },
-      );
-      expect(deletes, 2);
-      expect(finishes, 1);
-      expect(controller.connections['dropbox']!.enabled, false);
-      expect(
-        controller.connections['dropbox']!.replicaId,
-        'dropbox:1:${'d' * 64}',
-      );
-      expect(controller.adapters, isEmpty);
+      expect(requests, 2);
     },
   );
+
+  for (final (error, seconds) in [
+    (TimeoutException('Response lost'), 60),
+    (
+      FirebaseFunctionsException(
+        message: 'Synthetic failure',
+        code: 'unavailable',
+        details: {'retryAfterMs': 17000},
+      ),
+      17,
+    ),
+    (
+      FirebaseFunctionsException(
+        message: 'Synthetic failure',
+        code: 'aborted',
+        details: {'retryAfterMs': 30000},
+      ),
+      30,
+    ),
+    (
+      FirebaseFunctionsException(
+        message: 'Synthetic failure',
+        code: 'permission-denied',
+      ),
+      0,
+    ),
+  ]) {
+    test(
+      'OTP failure retains the applicable cooldown ($seconds seconds)',
+      () async {
+        var time = DateTime.utc(2026);
+        controller.dispose();
+        controller = create(now: () => time);
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        var requests = 0;
+        invoke = (name, data) async {
+          requests++;
+          if (requests == 1) throw error;
+          return {'requestId': 'retry'};
+        };
+        await expectLater(
+          controller.requestClearOtp('dropbox'),
+          throwsA(isA<SyncProviderFailure>()),
+        );
+        expect(controller.clearOtpRetrySeconds('dropbox'), seconds);
+        if (seconds > 0) {
+          await expectLater(
+            controller.requestClearOtp('dropbox'),
+            throwsA(isA<SyncProviderFailure>()),
+          );
+          expect(requests, 1);
+          time = time.add(Duration(seconds: seconds));
+        }
+        await controller.requestClearOtp('dropbox');
+        expect(requests, 2);
+      },
+    );
+  }
+
+  for (final codeRejected in [false, true]) {
+    test(
+      'new begin distinguishes code rejection from access denial ($codeRejected)',
+      () async {
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        invoke = (name, data) async {
+          expect(name, 'beginStorageClear');
+          throw FirebaseFunctionsException(
+            message: 'Synthetic failure',
+            code: 'permission-denied',
+            details: {
+              'reason': codeRejected ? 'clear_code_rejected' : 'denied',
+            },
+          );
+        };
+        for (final state in ['ready', 'clearing']) {
+          server['dropbox'] = {
+            ...server['dropbox']!,
+            'state': state,
+            'clearOperationId': state == 'clearing' ? 'c' * 64 : '',
+            'updatedAt': state == 'clearing' ? 20 : 10,
+          };
+          metadata.add(server);
+          await expectLater(
+            controller.clearSyncedData(
+              'dropbox',
+              'request',
+              '123456',
+              () async {
+                fail('Must not delete');
+              },
+            ),
+            throwsA(
+              isA<SyncProviderFailure>().having(
+                (e) => e is StorageClearCodeRejected,
+                'code rejected',
+                codeRejected,
+              ),
+            ),
+          );
+          expect(
+            controller.errors['dropbox'],
+            !codeRejected && state == 'clearing'
+                ? SyncProviderFailureKind.reconnectRequired
+                : isNull,
+            reason: 'Code rejection must not advertise reconnect during $state',
+          );
+        }
+      },
+    );
+  }
+
+  for (final state in ['ready', 'disconnecting', 'disconnected']) {
+    test('resume denial cannot authorize an OTP in $state state', () async {
+      await controller.prepareOAuth('dropbox');
+      await controller.authorizeOAuth('dropbox');
+      server['dropbox'] = {
+        ...server['dropbox']!,
+        'state': 'clearing',
+        'clearOperationId': 'c' * 64,
+        'updatedAt': 10,
+      };
+      metadata.add(server);
+      server['dropbox'] = {
+        ...server['dropbox']!,
+        'state': state,
+        'updatedAt': 20,
+      };
+      var resumes = 0;
+      invoke = (name, data) async {
+        expect(name, 'resumeStorageClear');
+        resumes++;
+        throw FirebaseFunctionsException(
+          code: 'permission-denied',
+          message: 'Account unavailable',
+          details: {'reason': 'denied'},
+        );
+      };
+      await expectLater(
+        controller.resumeSyncedDataClear('dropbox', () async {
+          fail('Must not delete');
+        }),
+        throwsA(
+          isA<SyncProviderFailure>()
+              .having(
+                (e) => e.kind,
+                'kind',
+                SyncProviderFailureKind.reconnectRequired,
+              )
+              .having(
+                (e) => e is StorageClearVerificationRequired,
+                'OTP fallback',
+                false,
+              ),
+        ),
+      );
+      expect(resumes, state == 'ready' ? 1 : 0);
+    });
+  }
+
+  for (final rejected in [true, false]) {
+    test(
+      'resume validates server operation before deletion (rejected=$rejected)',
+      () async {
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        server['dropbox'] = {
+          ...server['dropbox']!,
+          'state': 'clearing',
+          'enabled': false,
+          'clearOperationId': 'c' * 64,
+          'updatedAt': 10,
+        };
+        metadata.add(server);
+        invoke = (name, data) async {
+          expect(name, 'resumeStorageClear');
+          expect(data['operationId'], 'c' * 64);
+          if (rejected) {
+            throw FirebaseFunctionsException(
+              code: 'permission-denied',
+              message: 'Denied',
+              details: {'reason': 'clear_verification_required'},
+            );
+          }
+          return {'operationId': 'd' * 64};
+        };
+        var drained = false;
+        await expectLater(
+          controller.resumeSyncedDataClear('dropbox', () async {
+            drained = true;
+          }),
+          rejected
+              ? throwsA(isA<StorageClearVerificationRequired>())
+              : throwsA(isA<StorageClearNotConfirmed>()),
+        );
+        expect(drained, false);
+        expect(controller.connections['dropbox']!.clearOperationId, 'c' * 64);
+        expect(
+          controller.errors['dropbox'],
+          rejected ? isNull : SyncProviderFailureKind.unavailable,
+          reason: 'OTP verification is not a broken provider connection',
+        );
+      },
+    );
+  }
+
+  for (final lostResponse in [false, true]) {
+    test(
+      'completed clear survives metadata outage (lost response=$lostResponse)',
+      () async {
+        var deletes = 0;
+        controller.dispose();
+        controller = create(
+          client: () => MockClient((_) async {
+            deletes++;
+            return http.Response(
+              '{".tag":"complete","entries":[{".tag":"success"}]}',
+              200,
+            );
+          }),
+        );
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        final base = invoke;
+        invoke = (name, data) async {
+          if (name == 'beginStorageClear') {
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': 'clearing',
+              'enabled': false,
+              'clearOperationId': 'c' * 64,
+              'updatedAt': 10,
+            };
+            return {'operationId': 'c' * 64};
+          }
+          if (name == 'finishStorageClear') {
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': 'ready',
+              'enabled': false,
+              'clearOperationId': '',
+              'storageEpoch': 'd' * 64,
+              'credentialVersion': 3,
+              'updatedAt': 20,
+            };
+            metadataOffline = true;
+            if (lostResponse) throw TimeoutException('Lost finish response');
+            return {'success': true};
+          }
+          if (name == 'resumeStorageClear') {
+            expect(data['operationId'], 'c' * 64);
+            return {'operationId': 'c' * 64, 'completed': true};
+          }
+          return base(name, data);
+        };
+        await expectLater(
+          controller.clearSyncedData(
+            'dropbox',
+            'request',
+            '123456',
+            () async {},
+          ),
+          throwsA(isA<SyncProviderFailure>()),
+        );
+        expect(deletes, 1);
+        metadataOffline = false;
+        // Simulate a late update and new sync uploads before the visible Retry.
+        server['dropbox'] = {
+          ...server['dropbox']!,
+          'enabled': true,
+          'updatedAt': 21,
+        };
+        metadata.add(server);
+        await controller.resumeSyncedDataClear('dropbox', () async {
+          fail('Completed cleanup must not drain or delete');
+        });
+        expect(deletes, 1);
+        expect(controller.connections['dropbox']!.enabled, true);
+      },
+    );
+  }
+
+  for (final replaced in [false, true]) {
+    test(
+      'finish checks replacement without rejecting re-enabled sync ($replaced)',
+      () async {
+        controller.dispose();
+        controller = create(
+          client: () => MockClient(
+            (_) async => http.Response(
+              '{".tag":"complete","entries":[{".tag":"success"}]}',
+              200,
+            ),
+          ),
+        );
+        await controller.prepareOAuth('dropbox');
+        await controller.authorizeOAuth('dropbox');
+        final base = invoke;
+        invoke = (name, data) async {
+          if (name == 'beginStorageClear') {
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': 'clearing',
+              'enabled': false,
+              'clearOperationId': 'c' * 64,
+              'updatedAt': 10,
+            };
+            return {'operationId': 'c' * 64};
+          }
+          if (name == 'finishStorageClear') {
+            // A completed, then B started before the finish response was delivered.
+            server['dropbox'] = {
+              ...server['dropbox']!,
+              'state': replaced ? 'clearing' : 'ready',
+              'enabled': !replaced,
+              'clearOperationId': replaced ? 'e' * 64 : '',
+              'storageEpoch': 'd' * 64,
+              'credentialVersion': 3,
+              'updatedAt': 30,
+            };
+            return {'success': true};
+          }
+          return base(name, data);
+        };
+        await expectLater(
+          controller.clearSyncedData(
+            'dropbox',
+            'request',
+            '123456',
+            () async {},
+          ),
+          replaced
+              ? throwsA(isA<StorageClearVerificationRequired>())
+              : completes,
+        );
+        expect(controller.errors, isEmpty);
+      },
+    );
+  }
+
+  for (final scenario in [
+    'active',
+    'receipt-race',
+    'begin-lost',
+    'begin-unsent',
+  ]) {
+    test('old completion cannot satisfy a new clear ($scenario)', () async {
+      await controller.prepareOAuth('dropbox');
+      await controller.authorizeOAuth('dropbox');
+      // Observe A, then its late completion without acknowledging it locally.
+      server['dropbox'] = {
+        ...server['dropbox']!,
+        'enabled': false,
+        'state': 'clearing',
+        'clearOperationId': 'c' * 64,
+        'updatedAt': 10,
+      };
+      metadata.add(server);
+      server['dropbox'] = {
+        ...server['dropbox']!,
+        'state': 'ready',
+        'clearOperationId': '',
+        'storageEpoch': 'd' * 64,
+        'updatedAt': 20,
+      };
+      metadata.add(server);
+      void startNext() {
+        server['dropbox'] = {
+          ...server['dropbox']!,
+          'state': 'clearing',
+          'clearOperationId': 'e' * 64,
+          'updatedAt': 30,
+        };
+        metadata.add(server);
+      }
+
+      var resumes = 0;
+      invoke = (name, data) async {
+        if (name == 'beginStorageClear') {
+          if (scenario == 'begin-lost') startNext();
+          throw TimeoutException('Begin response unavailable');
+        }
+        expect(name, 'resumeStorageClear');
+        resumes++;
+        if (scenario == 'begin-lost') {
+          expect(data['operationId'], 'e' * 64);
+          return {'operationId': 'e' * 64, 'completed': false};
+        }
+        expect(data['operationId'], 'c' * 64);
+        if (scenario == 'active') {
+          throw FirebaseFunctionsException(
+            code: 'permission-denied',
+            message: 'Operation replaced',
+            details: {'reason': 'clear_verification_required'},
+          );
+        }
+        if (scenario == 'receipt-race') startNext();
+        return {'operationId': 'c' * 64, 'completed': true};
+      };
+      if (scenario == 'active') startNext();
+      if (scenario.startsWith('begin-')) {
+        await expectLater(
+          controller.clearSyncedData(
+            'dropbox',
+            'new-request',
+            '123456',
+            () async {
+              fail('Unacknowledged begin must not delete');
+            },
+          ),
+          throwsA(isA<StorageClearNotConfirmed>()),
+        );
+      }
+      var drained = false;
+      await expectLater(
+        controller.resumeSyncedDataClear('dropbox', () async {
+          drained = true;
+          // Stop before synthetic deletion; reaching this proves B was resumed.
+          throw StateError('Stop at drain');
+        }),
+        scenario == 'begin-lost'
+            ? throwsA(isA<SyncProviderFailure>())
+            : throwsA(isA<StorageClearVerificationRequired>()),
+      );
+      expect(drained, scenario == 'begin-lost');
+      expect(resumes, scenario == 'begin-unsent' ? 0 : 1);
+    });
+  }
+
+  for (final code in [
+    'not-found',
+    'unimplemented',
+    'internal',
+    'unavailable',
+    'permission-denied',
+  ]) {
+    test('resume failure $code chooses the correct recovery', () async {
+      await controller.prepareOAuth('dropbox');
+      await controller.authorizeOAuth('dropbox');
+      server['dropbox'] = {
+        ...server['dropbox']!,
+        'state': 'clearing',
+        'enabled': false,
+        'clearOperationId': 'c' * 64,
+        'updatedAt': 10,
+      };
+      metadata.add(server);
+      invoke = (name, _) async {
+        expect(name, 'resumeStorageClear');
+        throw FirebaseFunctionsException(
+          code: code,
+          message: 'Synthetic failure',
+        );
+      };
+      await expectLater(
+        controller.resumeSyncedDataClear('dropbox', () async {
+          fail('Rejected resume must not delete');
+        }),
+        code == 'not-found' || code == 'unimplemented'
+            ? throwsA(isA<StorageClearVerificationRequired>())
+            : code == 'permission-denied'
+            ? throwsA(
+                isA<SyncProviderFailure>().having(
+                  (e) => e.kind,
+                  'kind',
+                  SyncProviderFailureKind.reconnectRequired,
+                ),
+              )
+            : throwsA(isA<StorageClearNotConfirmed>()),
+      );
+    });
+  }
 
   for (final malformed in [false, true]) {
     test(

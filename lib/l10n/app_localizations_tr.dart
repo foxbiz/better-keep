@@ -3977,13 +3977,16 @@ class AppLocalizationsTr extends AppLocalizations {
       'Büyük kitaplıklar birkaç dakika sürebilir. Bu pencereyi kapatıp Better Keep\'i kullanmaya devam edebilirsiniz. Temizleme bitene kadar uygulamayı açık tutun.';
 
   @override
-  String get externalSyncClearUnconfirmed =>
-      'Temizlemenin başlayıp başlamadığını doğrulayamadık. Yeniden denemek için yeni bir kod isteyin.';
-
-  @override
   String get externalSyncClearRateLimited =>
       'Birkaç dakika bekleyip temizlemeyi yeniden deneyin.';
 
   @override
   String get editNote => 'Notu düzenle';
+
+  @override
+  String get externalSyncClearVerificationRequired =>
+      'Bu temizleme işlemi için yeni bir doğrulama kodu gerekiyor.';
+
+  @override
+  String get externalSyncClearUseNewCode => 'Yeni bir kod kullan';
 }

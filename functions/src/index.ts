@@ -76,6 +76,7 @@ export {
 	registerEncryptedStorageConnection,
 	releaseStorageRefreshLease,
 	requestStorageClearOtp,
+	resumeStorageClear,
 	setStorageConnectionEnabled,
 } from "./storageConnectionBackend";
 export {

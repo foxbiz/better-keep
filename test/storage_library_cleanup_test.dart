@@ -148,9 +148,9 @@ void main() {
     }
   });
 
-  test('Drive clears with bounded concurrency', () async {
+  test('Drive clears 250 files in three batch requests', () async {
     final drive = DriveHttpFixture();
-    for (var i = 0; i < 12; i++) {
+    for (var i = 0; i < 250; i++) {
       final logical = 'o-${i.toRadixString(16).padLeft(64, '0')}';
       drive.files['file-$i'] = Uint8List(0);
       drive.metadata['file-$i'] = {
@@ -163,28 +163,126 @@ void main() {
         },
       };
     }
-    var active = 0, peak = 0;
-    final client = MockClient((request) async {
-      if (request.method != 'DELETE') return drive.handle(request);
-      active++;
-      if (active > peak) peak = active;
-      await Future<void>.delayed(const Duration(milliseconds: 1));
-      try {
-        return await drive.handle(request);
-      } finally {
-        active--;
-      }
-    });
+    final client = MockClient(drive.handle);
     addTearDown(client.close);
     await GoogleDriveSyncTransport(
       httpClient: ProviderHttp(client),
       accessToken: () async => 'synthetic-access',
       libraryId: library,
     ).clearLibrary();
-    expect(peak, 4);
-    expect(active, 0);
+    expect(drive.deletionBatches.map((ids) => ids.length), [100, 100, 50]);
+    expect(drive.requests, 8);
     expect(drive.files, isEmpty);
   });
+
+  for (final failure in [
+    'rate',
+    'missing',
+    'duplicate',
+    'truncated',
+    'auth',
+    'reordered-auth',
+  ]) {
+    test('Drive batch $failure does not silently acknowledge deletion', () async {
+      final drive = DriveHttpFixture();
+      for (var i = 0; i < 2; i++) {
+        final logical = 'o-${'$i' * 64}';
+        drive.files['id-$i'] = Uint8List(0);
+        drive.metadata['id-$i'] = {
+          'id': 'id-$i',
+          'name': 'bk1-$library-$logical',
+          'appProperties': {
+            'library': library,
+            'protocol': '1',
+            'logical': logical,
+          },
+        };
+      }
+      var refreshed = 0;
+      var retried = 0;
+      final client = MockClient((request) async {
+        if (request.method == 'DELETE') {
+          retried++;
+          expect(request.url.path, '/drive/v3/files/id-1');
+          if (request.headers['authorization'] != 'Bearer refreshed') {
+            return http.Response('', 401);
+          }
+          return http.Response('', 404);
+        }
+        final response = await drive.handle(request);
+        if (request.url.path != '/batch/drive/v3') return response;
+        var body = response.body;
+        if (failure == 'rate' || failure.endsWith('auth')) {
+          final start = body.lastIndexOf('HTTP/1.1 204');
+          body =
+              body.substring(0, start) +
+              body
+                  .substring(start)
+                  .replaceFirst(
+                    'HTTP/1.1 204 Result',
+                    failure == 'rate'
+                        ? 'HTTP/1.1 429 Rate Limited\r\nRetry-After: 12'
+                        : 'HTTP/1.1 401 Unauthorized',
+                  );
+        } else if (failure == 'missing') {
+          body = body.replaceFirst(
+            'HTTP/1.1 204 Result',
+            'HTTP/1.1 404 Missing',
+          );
+        } else if (failure == 'duplicate') {
+          body = body.replaceFirst('response-delete-1', 'response-delete-0');
+        } else {
+          body = body.replaceFirst('--response_batch--', '');
+        }
+        if (failure == 'reordered-auth') {
+          final parts = body.split('--response_batch');
+          body =
+              '--response_batch${parts[2]}--response_batch${parts[1]}--response_batch--\r\n';
+          body = body.replaceAll(
+            'Content-Type: application/http',
+            'Content-Type: application/http; msgtype=response',
+          );
+        }
+        return http.Response(body, 200, headers: response.headers);
+      });
+      addTearDown(client.close);
+      final transport = GoogleDriveSyncTransport(
+        httpClient: ProviderHttp(
+          client,
+          refreshRejectedToken: (_) async {
+            refreshed++;
+            return 'refreshed';
+          },
+        ),
+        accessToken: () async => 'synthetic-access',
+        libraryId: library,
+      );
+      if (failure == 'rate') {
+        await expectLater(
+          transport.clearLibrary(),
+          throwsA(
+            isA<SyncProviderFailure>()
+                .having(
+                  (e) => e.kind,
+                  'kind',
+                  SyncProviderFailureKind.rateLimited,
+                )
+                .having(
+                  (e) => e.retryAfter,
+                  'delay',
+                  const Duration(seconds: 12),
+                ),
+          ),
+        );
+      } else if (failure == 'missing' || failure.endsWith('auth')) {
+        await transport.clearLibrary();
+      } else {
+        await expectLater(transport.clearLibrary(), throwsFormatException);
+      }
+      expect(refreshed, failure.endsWith('auth') ? 1 : 0);
+      expect(retried, failure.endsWith('auth') ? 2 : 0);
+    });
+  }
 
   test(
     'Nextcloud clears only the account library and never initializes it',

@@ -6960,12 +6960,6 @@ abstract class AppLocalizations {
   /// **'Large libraries may take a few minutes. You can close this dialog and keep using Better Keep. Keep the app open until cleanup finishes.'**
   String get externalSyncClearWorkingHint;
 
-  /// No description provided for @externalSyncClearUnconfirmed.
-  ///
-  /// In en, this message translates to:
-  /// **'We couldn\'t confirm whether clearing started. Request a new code to try again.'**
-  String get externalSyncClearUnconfirmed;
-
   /// No description provided for @externalSyncClearRateLimited.
   ///
   /// In en, this message translates to:
@@ -6977,6 +6971,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Edit note'**
   String get editNote;
+
+  /// No description provided for @externalSyncClearVerificationRequired.
+  ///
+  /// In en, this message translates to:
+  /// **'This cleanup needs a new verification code.'**
+  String get externalSyncClearVerificationRequired;
+
+  /// No description provided for @externalSyncClearUseNewCode.
+  ///
+  /// In en, this message translates to:
+  /// **'Use a new code'**
+  String get externalSyncClearUseNewCode;
 }
 
 class _AppLocalizationsDelegate

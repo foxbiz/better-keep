@@ -24,9 +24,21 @@ import 'storage_usage.dart';
 
 enum StorageClearStage { verifying, waiting, deleting, finishing }
 
-/// The server may have consumed the code; retry must request a fresh one.
+/// The server may have consumed the code; refresh before choosing how to retry.
 class StorageClearNotConfirmed extends SyncProviderFailure {
   const StorageClearNotConfirmed() : super(SyncProviderFailureKind.unavailable);
+}
+
+/// A pending clear belongs to another device or has been replaced.
+class StorageClearVerificationRequired extends SyncProviderFailure {
+  const StorageClearVerificationRequired()
+    : super(SyncProviderFailureKind.reconnectRequired);
+}
+
+/// The server rejected the code after validating account and connection access.
+class StorageClearCodeRejected extends SyncProviderFailure {
+  const StorageClearCodeRejected()
+    : super(SyncProviderFailureKind.reconnectRequired);
 }
 
 enum StorageConnectionAction {
@@ -164,6 +176,11 @@ class StorageConnectionController extends ChangeNotifier {
   late final StreamSubscription<Map<String, Map<String, dynamic>>>
   _subscription;
   final _connections = <String, StorageConnection>{};
+  // Keep the attempted id when late metadata clears it. Retry must ask about
+  // that operation, never silently switch to deleting a newly populated epoch.
+  final _clearOperations = <String, String>{};
+  final _clearOtpRetryAt = <String, DateTime>{};
+
   final _sessions = <String, StorageProviderSession>{};
   final _actions = <String, StorageConnectionAction>{};
   final _errors = <String, SyncProviderFailureKind>{};
@@ -241,6 +258,8 @@ class StorageConnectionController extends ChangeNotifier {
       if (data == null) {
         if (_awaitingMetadata.contains(provider)) continue;
         _connections.remove(provider);
+        _clearOperations.remove(provider);
+        _clearOtpRetryAt.remove(provider);
         _invalidMetadata.remove(provider);
         if (_errors[provider] == SyncProviderFailureKind.corruptData) {
           _errors.remove(provider);
@@ -291,6 +310,15 @@ class StorageConnectionController extends ChangeNotifier {
         current == null ||
         !current.hasSameSession(next)) {
       _errors.remove(provider);
+    }
+    if (current != null &&
+        (current.generation != next.generation ||
+            current.libraryId != next.libraryId)) {
+      _clearOperations.remove(provider);
+      _clearOtpRetryAt.remove(provider);
+    }
+    if (next.state == 'clearing' && next.clearOperationId.isNotEmpty) {
+      _clearOperations.putIfAbsent(provider, () => next.clearOperationId);
     }
     _connections[provider] = next;
     _reconcile(provider);
@@ -357,9 +385,11 @@ class StorageConnectionController extends ChangeNotifier {
       if (error is _StorageAuthorizationCancelled) rethrow;
       if (!_active) throw StateError('Storage account session has ended');
       final failure = _failure(error);
-      // A rejected clear code is not a broken provider connection.
-      if (action != StorageConnectionAction.clearing ||
-          _connections[provider]?.state == 'clearing') {
+      // OTP feedback belongs to the cleanup flow, not provider connection health.
+      if (failure is! StorageClearCodeRejected &&
+          failure is! StorageClearVerificationRequired &&
+          (action != StorageConnectionAction.clearing ||
+              _connections[provider]?.state == 'clearing')) {
         _errors[provider] = failure.kind;
       }
       throw failure;
@@ -843,17 +873,75 @@ class StorageConnectionController extends ChangeNotifier {
     }
   }
 
+  /// Session-scoped so reopening a dialog cannot bypass the server cooldown.
+  int clearOtpRetrySeconds(String provider) {
+    final retryAt = _clearOtpRetryAt[provider];
+    if (retryAt == null) return 0;
+    final remaining = retryAt.difference(now()).inMilliseconds;
+    return remaining <= 0 ? 0 : (remaining / 1000).ceil();
+  }
+
+  void _requireClearAvailable(String provider) {
+    _guard();
+    if (!const ['ready', 'clearing'].contains(_connections[provider]?.state)) {
+      throw const SyncProviderFailure(
+        SyncProviderFailureKind.reconnectRequired,
+      );
+    }
+  }
+
   Future<Map<String, dynamic>> requestClearOtp(String provider) async {
     _checkProvider(provider);
+    _requireClearAvailable(provider);
+    if (clearOtpRetrySeconds(provider) > 0) {
+      throw const SyncProviderFailure(SyncProviderFailureKind.rateLimited);
+    }
+    final connection = _connections[provider]!;
     final capability = await _capability(provider);
     _guard();
-    final result = await call('requestStorageClearOtp', {
-      'provider': provider,
-      'deviceId': deviceId,
-      'capability': capability,
-    });
-    _guard();
-    return Map<String, dynamic>.from(result as Map);
+    void retainCooldown(int milliseconds) {
+      if (_connections[provider]?.hasSameSession(connection) == true) {
+        _clearOtpRetryAt[provider] = now().add(
+          Duration(milliseconds: milliseconds),
+        );
+      }
+    }
+
+    try {
+      final result = await call('requestStorageClearOtp', {
+        'provider': provider,
+        'deviceId': deviceId,
+        'capability': capability,
+      });
+      _guard();
+      retainCooldown(60000);
+      return Map<String, dynamic>.from(result as Map);
+    } catch (error) {
+      _guard();
+      final details = error is FirebaseFunctionsException
+          ? error.details
+          : null;
+      final retryAfterMs = details is Map ? details['retryAfterMs'] : null;
+      if (retryAfterMs is num &&
+          retryAfterMs.isFinite &&
+          retryAfterMs >= 0 &&
+          retryAfterMs <= 60000) {
+        // Relative server timing also works after restart or another device's OTP.
+        retainCooldown(retryAfterMs.ceil());
+      } else if (error is! FirebaseFunctionsException ||
+          !const [
+            'permission-denied',
+            'unauthenticated',
+            'failed-precondition',
+            'invalid-argument',
+            'not-found',
+            'unimplemented',
+          ].contains(error.code)) {
+        // A lost response cannot prove that the server did not create a challenge.
+        retainCooldown(60000);
+      }
+      throw _failure(error);
+    }
   }
 
   Future<void> clearSyncedData(
@@ -862,29 +950,84 @@ class StorageConnectionController extends ChangeNotifier {
     String code,
     Future<void> Function() drain, {
     void Function(StorageClearStage stage)? onProgress,
+  }) => _clearSyncedData(
+    provider,
+    drain,
+    requestId: requestId,
+    code: code,
+    onProgress: onProgress,
+  );
+
+  Future<void> resumeSyncedDataClear(
+    String provider,
+    Future<void> Function() drain, {
+    void Function(StorageClearStage stage)? onProgress,
+  }) => _clearSyncedData(provider, drain, onProgress: onProgress);
+
+  Future<void> _clearSyncedData(
+    String provider,
+    Future<void> Function() drain, {
+    String? requestId,
+    String? code,
+    void Function(StorageClearStage stage)? onProgress,
   }) => _perform(provider, StorageConnectionAction.clearing, () async {
     const stepTimeout = Duration(seconds: 45);
     onProgress?.call(StorageClearStage.verifying);
     await _discardAuthorization(provider).timeout(stepTimeout);
+    final resuming = requestId == null;
+    // A new OTP attempt must never inherit an older completion receipt, even
+    // when begin fails before reaching the server or its response is lost.
+    if (!resuming) _clearOperations.remove(provider);
+    final attemptedId = _clearOperations[provider];
+    if (resuming) await _reload(provider).timeout(stepTimeout);
+    _requireClearAvailable(provider);
     final capability = await _capability(provider);
     _guard();
+    final pendingId = attemptedId ?? _connections[provider]?.clearOperationId;
+    if (resuming && (pendingId == null || pendingId.isEmpty)) {
+      throw const StorageClearVerificationRequired();
+    }
     late final String operationId;
     try {
-      final result = await call('beginStorageClear', {
-        'provider': provider,
-        'deviceId': deviceId,
-        'capability': capability,
-        'requestId': requestId,
-        'code': code,
-      }).timeout(stepTimeout);
+      final result = await call(
+        resuming ? 'resumeStorageClear' : 'beginStorageClear',
+        {
+          'provider': provider,
+          'deviceId': deviceId,
+          'capability': capability,
+          if (resuming)
+            'operationId': pendingId
+          else ...{
+            'requestId': requestId,
+            'code': code,
+          },
+        },
+      ).timeout(stepTimeout);
       _guard();
       final id = result is Map ? result['operationId'] : null;
-      if (id is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(id)) {
+      if (id is! String ||
+          !RegExp(r'^[0-9a-f]{64}$').hasMatch(id) ||
+          (resuming && id != pendingId)) {
         throw const FormatException('Invalid clear operation');
       }
       operationId = id;
+      if (resuming && result['completed'] == true) {
+        // The server's durable receipt is authoritative even if sync has since
+        // been enabled or metadata reads are still unavailable.
+        try {
+          await _reload(provider).timeout(const Duration(seconds: 5));
+        } catch (_) {
+          _guard();
+        }
+        _completeClear(provider, operationId);
+        return;
+      }
+      _clearOperations[provider] = id;
+      // Only a new acknowledged begin consumes the OTP challenge.
+      if (!resuming) _clearOtpRetryAt.remove(provider);
     } catch (error) {
       _guard();
+      if (error is StorageClearVerificationRequired) rethrow;
       // A lost response is not evidence of a bad code. Refresh metadata once,
       // but do not delete anything without the acknowledged operation id.
       try {
@@ -893,6 +1036,23 @@ class StorageConnectionController extends ChangeNotifier {
         // Offline metadata cannot resolve whether the server consumed the code.
       }
       _guard();
+      if (!resuming &&
+          error is FirebaseFunctionsException &&
+          error.code == 'permission-denied' &&
+          error.details is Map &&
+          (error.details as Map)['reason'] == 'clear_code_rejected') {
+        throw const StorageClearCodeRejected();
+      }
+      if (resuming &&
+          error is FirebaseFunctionsException &&
+          (const ['not-found', 'unimplemented'].contains(error.code) ||
+              (error.code == 'permission-denied' &&
+                  error.details is Map &&
+                  (error.details as Map)['reason'] ==
+                      'clear_verification_required'))) {
+        _clearOperations.remove(provider);
+        throw const StorageClearVerificationRequired();
+      }
       if (error is FirebaseFunctionsException &&
           const [
             'permission-denied',
@@ -939,18 +1099,50 @@ class StorageConnectionController extends ChangeNotifier {
       );
       if (!current()) throw StateError('Clear operation replaced');
       onProgress?.call(StorageClearStage.finishing);
-      await call('finishStorageClear', {
-        'provider': provider,
-        'deviceId': deviceId,
-        'capability': capability,
-        'operationId': operationId,
-      }).timeout(stepTimeout);
-      _guard();
-      await _reload(provider).timeout(stepTimeout);
+      try {
+        await call('finishStorageClear', {
+          'provider': provider,
+          'deviceId': deviceId,
+          'capability': capability,
+          'operationId': operationId,
+        }).timeout(stepTimeout);
+        _guard();
+        await _reload(provider).timeout(stepTimeout);
+      } catch (_) {
+        _guard();
+        try {
+          await _reload(provider).timeout(const Duration(seconds: 5));
+        } catch (_) {
+          // A metadata listener may already have confirmed the completion.
+        }
+        _guard();
+        final latest = _connections[provider];
+        // Only finishing a clear rotates this namespace. A lost finish response
+        // must not invite a new OTP and another deletion of the fresh library.
+        if (latest == null ||
+            latest.state != 'ready' ||
+            latest.enabled ||
+            latest.generation != connection.generation ||
+            latest.libraryId != connection.libraryId ||
+            latest.storageEpoch == connection.storageEpoch) {
+          rethrow;
+        }
+      }
+      _completeClear(provider, operationId);
     } finally {
       cleanup.dispose();
     }
   });
+
+  void _completeClear(String provider, String operationId) {
+    _guard();
+    _clearOperations.remove(provider);
+    final latest = _connections[provider];
+    if (latest?.state == 'clearing' &&
+        latest?.clearOperationId != operationId) {
+      throw const StorageClearVerificationRequired();
+    }
+  }
 
   Future<String?> _capability(String provider, {bool optional = false}) async {
     final connection = _connections[provider];
@@ -974,6 +1166,8 @@ class StorageConnectionController extends ChangeNotifier {
     if (data == null) {
       _awaitingMetadata.remove(provider);
       _connections.remove(provider);
+      _clearOperations.remove(provider);
+      _clearOtpRetryAt.remove(provider);
       _sessions.remove(provider)?.dispose();
     } else {
       _adopt(provider, data);
@@ -1017,6 +1211,8 @@ class StorageConnectionController extends ChangeNotifier {
     authorization.dispose();
     _labels.clear();
     _connections.clear();
+    _clearOperations.clear();
+    _clearOtpRetryAt.clear();
     super.dispose();
   }
 }

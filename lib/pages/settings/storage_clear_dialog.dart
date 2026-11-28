@@ -8,7 +8,7 @@ import '../../services/external_sync/storage_connection_controller.dart';
 import '../../services/external_sync/sync_provider_adapter.dart';
 import '../../utils/l10n_helper.dart';
 
-/// No deletion runs until the backend consumes a provider/account-bound OTP.
+/// New clears require OTP; retries resume the same server-authorized operation.
 class StorageClearDialog extends StatefulWidget {
   const StorageClearDialog({
     super.key,
@@ -25,6 +25,22 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
   final _code = TextEditingController();
   String? _requestId, _error;
   bool _busy = false;
+  bool _unavailable = false;
+  bool _requiresVerification = false;
+  bool _uncertain = false;
+  late bool _resume;
+  bool get _resuming => !_requiresVerification && (_uncertain || _resume);
+
+  @override
+  void initState() {
+    super.initState();
+    // Keep the user's chosen operation stable while remote metadata changes.
+    _resume =
+        widget.session.connections.connections[widget.provider]?.state ==
+        'clearing';
+    _refreshResendTimer();
+  }
+
   bool _dismissed = false;
   bool get _canDismiss =>
       !_busy || (_stage != null && _stage != StorageClearStage.verifying);
@@ -38,8 +54,36 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
     super.dispose();
   }
 
+  void _refreshResendTimer() {
+    _resendTimer?.cancel();
+    _resendSeconds = widget.session.connections.clearOtpRetrySeconds(
+      widget.provider,
+    );
+    if (_resendSeconds == 0) return;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(
+        () => _resendSeconds = widget.session.connections.clearOtpRetrySeconds(
+          widget.provider,
+        ),
+      );
+      if (_resendSeconds == 0) timer.cancel();
+    });
+  }
+
+  String get _unavailableMessage =>
+      const [
+        'ready',
+        'clearing',
+      ].contains(widget.session.connections.connections[widget.provider]?.state)
+      ? context.l10n.externalSyncUnavailable
+      : context.l10n.externalSyncFailure('reconnectRequired');
+
   Future<void> _send() async {
-    if (_busy || (_requestId != null && _resendSeconds > 0)) return;
+    if (_busy || _unavailable || _resendSeconds > 0) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -52,20 +96,23 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
       setState(() {
         _requestId = result['requestId'] as String;
         _code.clear();
-        _resendSeconds = 60;
+        _refreshResendTimer();
       });
-      _resendTimer?.cancel();
-      _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
-        setState(() => _resendSeconds--);
-        if (_resendSeconds == 0) timer.cancel();
-      });
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
-        setState(() => _error = context.l10n.externalSyncClearSendError);
+        setState(() {
+          _unavailable =
+              error is SyncProviderFailure &&
+              error.kind == SyncProviderFailureKind.reconnectRequired;
+          _refreshResendTimer();
+          _error = _unavailable
+              ? _unavailableMessage
+              : error is SyncProviderFailure &&
+                    error.kind == SyncProviderFailureKind.rateLimited &&
+                    _resendSeconds > 0
+              ? null // The button displays the server's remaining cooldown.
+              : context.l10n.externalSyncClearSendError;
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -73,7 +120,12 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
   }
 
   Future<void> _clear() async {
-    if (_busy || _requestId == null || _code.text.length != 6) return;
+    final resuming = _resuming;
+    if (_busy ||
+        _unavailable ||
+        (!resuming && (_requestId == null || _code.text.length != 6))) {
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -84,7 +136,8 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
     if (initialConnection == null) {
       setState(() {
         _busy = false;
-        _error = context.l10n.externalSyncUnavailable;
+        _unavailable = true;
+        _error = _unavailableMessage;
       });
       return;
     }
@@ -92,18 +145,40 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
     final route = ModalRoute.of(context);
     final navigator = Navigator.of(context);
     try {
-      await session.connections.clearSyncedData(
-        provider,
-        _requestId!,
-        _code.text,
-        () async {
-          await session.scheduler.waitForIdle(connectionId: connectionId);
-          await session.engine.waitForIdle(connectionId: connectionId);
-        },
-        onProgress: (stage) {
-          if (mounted && !_dismissed) setState(() => _stage = stage);
-        },
-      );
+      Future<void> drain() async {
+        await session.scheduler.waitForIdle(connectionId: connectionId);
+        await session.engine.waitForIdle(connectionId: connectionId);
+      }
+
+      void progress(StorageClearStage stage) {
+        if (mounted && !_dismissed) {
+          setState(() {
+            _stage = stage;
+            if (stage != StorageClearStage.verifying) {
+              _requiresVerification = false;
+              _uncertain = false;
+              _resume = true;
+              _refreshResendTimer();
+            }
+          });
+        }
+      }
+
+      if (resuming) {
+        await session.connections.resumeSyncedDataClear(
+          provider,
+          drain,
+          onProgress: progress,
+        );
+      } else {
+        await session.connections.clearSyncedData(
+          provider,
+          _requestId!,
+          _code.text,
+          drain,
+          onProgress: progress,
+        );
+      }
       if (mounted && !_dismissed && route?.isActive == true) {
         if (route!.isCurrent) {
           navigator.pop(true);
@@ -114,19 +189,32 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
     } catch (error) {
       if (mounted && !_dismissed) {
         setState(() {
-          final current = session.connections.connections[provider];
+          // Remote metadata may belong to another device's operation. Only
+          // this attempt's acknowledged progress proves its code was accepted.
           final started =
-              (_stage != null && _stage != StorageClearStage.verifying) ||
-              (current?.state == 'clearing' &&
-                  current?.clearOperationId !=
-                      initialConnection.clearOperationId);
+              _stage != null && _stage != StorageClearStage.verifying;
           final uncertain = error is StorageClearNotConfirmed;
-          _error = uncertain
-              ? context.l10n.externalSyncClearUnconfirmed
+          _unavailable =
+              error is SyncProviderFailure &&
+              error.kind == SyncProviderFailureKind.reconnectRequired &&
+              error is! StorageClearVerificationRequired &&
+              error is! StorageClearCodeRejected;
+          if (error is StorageClearVerificationRequired) {
+            _requiresVerification = true;
+            _uncertain = false;
+          } else if (started || uncertain) {
+            _requiresVerification = false;
+            _uncertain = uncertain;
+            _resume = true;
+          }
+          _error = error is StorageClearVerificationRequired
+              ? context.l10n.externalSyncClearVerificationRequired
+              : _unavailable
+              ? _unavailableMessage
               : error is SyncProviderFailure &&
                     error.kind == SyncProviderFailureKind.rateLimited
               ? context.l10n.externalSyncClearRateLimited
-              : started
+              : started || resuming || _resuming
               ? context.l10n.externalSyncClearRetryError
               : context.l10n.externalSyncClearCodeError;
           if (started || uncertain) _requestId = null;
@@ -146,7 +234,8 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final verifying = _requestId != null;
+    final resuming = _resuming;
+    final verifying = !_unavailable && !resuming && _requestId != null;
     return PopScope(
       canPop: _canDismiss,
       onPopInvokedWithResult: (didPop, _) {
@@ -183,9 +272,11 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
                 const LinearProgressIndicator(),
                 const SizedBox(height: 12),
                 if (_canDismiss) Text(l10n.externalSyncClearWorkingHint),
-              ] else
+              ] else if (!resuming || _error == null)
                 Text(
-                  verifying
+                  resuming
+                      ? l10n.externalSyncClearRetryError
+                      : verifying
                       ? l10n.externalSyncClearCodeSent
                       : l10n.externalSyncClearMessage,
                 ),
@@ -218,6 +309,22 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ],
+              if (resuming && _uncertain && !_busy && !_unavailable)
+                Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: TextButton(
+                    onPressed: () => setState(() {
+                      // This only chooses verification; sending a code and
+                      // starting a new clear still require explicit actions.
+                      _requiresVerification = true;
+                      _uncertain = false;
+                      _requestId = null;
+                      _error = null;
+                      _code.clear();
+                    }),
+                    child: Text(l10n.externalSyncClearUseNewCode),
+                  ),
+                ),
             ],
           ),
         ),
@@ -261,8 +368,13 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
                         ? Theme.of(context).colorScheme.onError
                         : null,
                   ),
-                  onPressed: _busy
+                  onPressed:
+                      _busy ||
+                          _unavailable ||
+                          (!resuming && !verifying && _resendSeconds > 0)
                       ? null
+                      : resuming
+                      ? _clear
                       : !verifying
                       ? _send
                       : _code.text.length == 6
@@ -279,8 +391,12 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
                           ),
                         )
                       : Text(
-                          verifying
+                          resuming
+                              ? l10n.retry
+                              : verifying
                               ? l10n.clear
+                              : _resendSeconds > 0
+                              ? l10n.resendCodeIn(_resendSeconds)
                               : l10n.externalSyncClearSendCode,
                           textAlign: TextAlign.center,
                         ),

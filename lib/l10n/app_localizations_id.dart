@@ -3965,13 +3965,16 @@ class AppLocalizationsId extends AppLocalizations {
       'Pustaka besar mungkin memerlukan beberapa menit. Anda dapat menutup dialog ini dan tetap menggunakan Better Keep. Biarkan aplikasi terbuka sampai pembersihan selesai.';
 
   @override
-  String get externalSyncClearUnconfirmed =>
-      'Kami tidak dapat memastikan apakah pembersihan sudah dimulai. Minta kode baru untuk mencoba lagi.';
-
-  @override
   String get externalSyncClearRateLimited =>
       'Tunggu beberapa menit, lalu coba bersihkan lagi.';
 
   @override
   String get editNote => 'Edit catatan';
+
+  @override
+  String get externalSyncClearVerificationRequired =>
+      'Pembersihan ini memerlukan kode verifikasi baru.';
+
+  @override
+  String get externalSyncClearUseNewCode => 'Gunakan kode baru';
 }

@@ -3989,13 +3989,16 @@ class AppLocalizationsEn extends AppLocalizations {
       'Large libraries may take a few minutes. You can close this dialog and keep using Better Keep. Keep the app open until cleanup finishes.';
 
   @override
-  String get externalSyncClearUnconfirmed =>
-      'We couldn\'t confirm whether clearing started. Request a new code to try again.';
-
-  @override
   String get externalSyncClearRateLimited =>
       'Please wait a few minutes, then try clearing again.';
 
   @override
   String get editNote => 'Edit note';
+
+  @override
+  String get externalSyncClearVerificationRequired =>
+      'This cleanup needs a new verification code.';
+
+  @override
+  String get externalSyncClearUseNewCode => 'Use a new code';
 }

@@ -91,6 +91,7 @@ test("lists every supported suite and treats an omitted suite as help", () => {
 		"reminders",
 		"review-prompts",
 		"search",
+		"storage-clear-e2e",
 		"subscription-management",
 		"unit",
 		"visibility",

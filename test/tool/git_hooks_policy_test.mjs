@@ -50,7 +50,7 @@ test("pull requests to main run portable and native gates without release builds
 	const checks = extractWorkflowJob(buildReleaseWorkflow, "release-checks");
 	assert.doesNotMatch(checks, /^\s+if:/m);
 	assert.match(checks, /needs: image-share-native/);
-	assert.match(checks, /suite: \[release-core, offline-browser\]/);
+	assert.match(checks, /suite: \[release-core, offline-browser, storage-clear-e2e\]/);
 	const native = extractWorkflowJob(buildReleaseWorkflow, "image-share-native");
 	assert.match(native, /runs-on: macos-latest/);
 	assert.doesNotMatch(native, /^\s+if:/m);

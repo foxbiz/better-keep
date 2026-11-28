@@ -252,6 +252,17 @@ const suites = {
 			]),
 		],
 	),
+	"storage-clear-e2e": defineSuite(
+		"Verify cleanup and OTP recovery in Chrome with isolated backend transactions.",
+		() => [
+			functionsStep(["--", "npm", "--prefix", "functions", "run", "build"]),
+			firebaseStep([
+				"--", "emulators:exec", "--only", "firestore",
+				"--project", "demo-storage-clear", "--config", "firebase.emulator-tests.json",
+				"node tool/storage_clear_e2e.cjs",
+			]),
+		],
+	),
 	"firebase-emulator-functions": defineSuite(
 		"Run Functions tests in isolated Firebase emulators.",
 		() => [

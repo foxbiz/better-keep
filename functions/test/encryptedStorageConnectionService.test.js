@@ -262,12 +262,12 @@ test("clear OTP is scoped, rate limited, attempt limited and single use", async 
 				otp.requestId,
 				"000000",
 			),
-			/denied/,
+			/clear_code_rejected/,
 		);
 	assert.equal(t.record().clearChallenge.attempts, 5);
 	await assert.rejects(
 		t.service.beginClear(c, t.registration.capability, otp.requestId, otp.code),
-		/denied/,
+		/clear_code_rejected/,
 	);
 	assert.equal(t.record().public.state, "ready");
 	t.advance();
@@ -281,6 +281,20 @@ test("clear OTP is scoped, rate limited, attempt limited and single use", async 
 	assert.equal(t.record().public.state, "clearing");
 	assert.equal(t.record().public.enabled, false);
 	assert.equal(t.record().clearChallenge, null);
+	const approved = structuredClone(t.record());
+	t.advance(); // OTP expiry does not expire the already authorized operation.
+	assert.deepEqual(await t.service.resumeClear(c, t.registration.capability, op.operationId),
+		{ operationId: op.operationId, completed: false });
+	assert.deepEqual(t.record(), approved);
+	for (const [ctx, cap, id] of [
+		[{ ...c, deviceId: "other-device" }, t.registration.capability, op.operationId],
+		[c, capability(), op.operationId],
+		[c, t.registration.capability, "f".repeat(64)],
+		[{ ...c, provider: "dropbox", connectionId: "dropbox" }, t.registration.capability, op.operationId],
+	]) {
+		await assert.rejects(t.service.resumeClear(ctx, cap, id), cap === t.registration.capability && ctx.provider === c.provider ? /clear_verification_required/ : /denied/);
+	}
+
 	await assert.rejects(
 		t.service.beginClear(
 			c,
@@ -288,7 +302,7 @@ test("clear OTP is scoped, rate limited, attempt limited and single use", async 
 			retry.requestId,
 			retry.code,
 		),
-		/denied/,
+		/clear_code_rejected/,
 	);
 	await assert.rejects(
 		t.service.setEnabled(c, t.registration.capability, true),
@@ -317,6 +331,14 @@ test("clear OTP is scoped, rate limited, attempt limited and single use", async 
 	await t.service.finishClear(c, t.registration.capability, op.operationId);
 	assert.equal(t.record().public.enabled, false);
 	assert.equal(t.record().public.state, "ready");
+	assert.deepEqual(await t.service.resumeClear(c, t.registration.capability, op.operationId),
+		{ operationId: op.operationId, completed: true });
+	await t.service.setEnabled(c, t.registration.capability, true);
+	const completed = structuredClone(t.record());
+	assert.deepEqual(await t.service.resumeClear(c, t.registration.capability, op.operationId),
+		{ operationId: op.operationId, completed: true });
+	assert.deepEqual(t.record(), completed);
+	await assert.rejects(t.service.resumeClear({ ...c, deviceId: "other-device" }, t.registration.capability, op.operationId), /clear_verification_required/);
 	assert.equal(t.record().public.credentialVersion, 3);
 	const epoch = t.record().public.storageEpoch;
 	assert.match(epoch, /^[0-9a-f]{64}$/);
@@ -336,6 +358,37 @@ test("clear OTP is scoped, rate limited, attempt limited and single use", async 
 	assert.equal(t.record().public.credentialVersion, 3);
 });
 
+test("an older completion cannot acknowledge a newer active clear", async () => {
+	const t = setup();
+	const c = { ...context, deviceId: "approved-device" };
+	await t.service.register(c, t.registration);
+	const begin = async () => {
+		const otp = await t.service.requestClear(c, t.registration.capability);
+		return t.service.beginClear(c, t.registration.capability, otp.requestId, otp.code);
+	};
+	const first = await begin();
+	await t.service.finishClear(c, t.registration.capability, first.operationId);
+	const second = await begin();
+	const active = structuredClone(t.record());
+	await assert.rejects(
+		t.service.resumeClear(c, t.registration.capability, first.operationId),
+		/clear_verification_required/,
+	);
+	assert.deepEqual(
+		await t.service.resumeClear(c, t.registration.capability, second.operationId),
+		{ operationId: second.operationId, completed: false },
+	);
+	assert.deepEqual(t.record(), active);
+	await t.service.finishClear(c, t.registration.capability, second.operationId);
+	for (const begin of [true, false]) {
+		await t.service.disconnect(c, t.registration.capability, begin);
+		await assert.rejects(
+			t.service.resumeClear(c, t.registration.capability, second.operationId),
+			/reconnect_required/,
+		);
+	}
+});
+
 test("expired code cannot clear; refresh rotation finishes before OTP is consumed", async () => {
 	const t = setup();
 	const c = { ...context, deviceId: "device" };
@@ -344,7 +397,7 @@ test("expired code cannot clear; refresh rotation finishes before OTP is consume
 	for (let i = 0; i < 10; i++) t.advance();
 	await assert.rejects(
 		t.service.beginClear(c, t.registration.capability, otp.requestId, otp.code),
-		/denied/,
+		/clear_code_rejected/,
 	);
 	otp = await t.service.requestClear(c, t.registration.capability);
 	const lease = await t.service.acquire(c, t.registration.capability, 1, 1);

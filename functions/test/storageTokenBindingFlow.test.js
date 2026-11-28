@@ -439,6 +439,9 @@ for (const provider of ["google_drive", "dropbox", "nextcloud", "webdav"]) {
       const operation = await call(connections.beginStorageClear, "alice", {
         ...input, requestId: challenge.requestId, code,
       });
+      assert.deepEqual(await call(connections.resumeStorageClear, "alice", {
+        ...input, operationId: operation.operationId,
+      }), { operationId: operation.operationId, completed: false });
       await call(connections.finishStorageClear, "alice", {
         ...input, operationId: operation.operationId,
       });
@@ -452,4 +455,55 @@ for (const provider of ["google_drive", "dropbox", "nextcloud", "webdav"]) {
       }
     });
   }
+}
+
+
+test("cleanup resume distinguishes verification from account lifecycle denial", async () => {
+  const c = await connect("alice");
+  const input = { provider: "google_drive", capability: c.base.capability, operationId: "c".repeat(64) };
+  await assert.rejects(call(connections.resumeStorageClear, "alice", input), {
+    code: "permission-denied", details: { reason: "clear_verification_required" },
+  });
+  const path = "users/alice";
+  records.set(path, { ...records.get(path), scheduledDeletion: { requestedAt: 1 } });
+  await assert.rejects(call(connections.resumeStorageClear, "alice", input), {
+    code: "permission-denied", details: { reason: "denied" },
+  });
+});
+
+
+test("OTP delivery failure preserves and reports the challenge cooldown", async () => {
+  const c = await connect("alice");
+  const input = { provider: "google_drive", capability: c.base.capability };
+  mock.method(config.auth, "getUser", async () => ({ email: "qa@example.invalid", emailVerified: true }));
+  let sends = 0;
+  mock.method(require("../lib/utils"), "sendEmail", async () => { sends++; throw new Error("Synthetic delivery failure"); });
+  await assert.rejects(call(connections.requestStorageClearOtp, "alice", input), (error) => {
+    assert.equal(error.code, "unavailable");
+    assert.ok(error.details.retryAfterMs > 0 && error.details.retryAfterMs <= 60000);
+    return true;
+  });
+  // A fresh caller has no local deadline; the server reports its remaining time.
+  record("alice").clearChallenge.createdAt -= 10000;
+  await assert.rejects(call(connections.requestStorageClearOtp, "alice", input), (error) => {
+    assert.equal(error.code, "aborted");
+    assert.ok(error.details.retryAfterMs > 0 && error.details.retryAfterMs <= 50000);
+    return true;
+  });
+  assert.equal(sends, 1);
+});
+
+for (const state of ["code", "device", "retired"]) {
+  test(`new begin distinguishes ${state} rejection`, async () => {
+    const c = await connect("alice");
+    const input = { provider: "google_drive", capability: c.base.capability, requestId: "a".repeat(64), code: "123456" };
+    if (state === "device") records.set("users/alice/devices/device", { status: "revoked" });
+    if (state === "retired") await call(connections.beginStorageDisconnect, "alice", { provider: "google_drive", capability: c.base.capability });
+    await assert.rejects(call(connections.beginStorageClear, "alice", input), (error) => {
+      if (state === "code") assert.equal(error.details.reason, "clear_code_rejected");
+      if (state === "device") { assert.equal(error.code, "permission-denied"); assert.notEqual(error.details?.reason, "clear_code_rejected"); }
+      if (state === "retired") assert.equal(error.details.reason, "reconnect_required");
+      return true;
+    });
+  });
 }

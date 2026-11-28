@@ -4025,13 +4025,16 @@ class AppLocalizationsPt extends AppLocalizations {
       'Bibliotecas grandes podem levar alguns minutos. Você pode fechar esta janela e continuar usando o Better Keep. Mantenha o app aberto até a limpeza terminar.';
 
   @override
-  String get externalSyncClearUnconfirmed =>
-      'Não foi possível confirmar se a limpeza começou. Solicite um novo código para tentar novamente.';
-
-  @override
   String get externalSyncClearRateLimited =>
       'Aguarde alguns minutos e tente limpar novamente.';
 
   @override
   String get editNote => 'Editar nota';
+
+  @override
+  String get externalSyncClearVerificationRequired =>
+      'Esta limpeza precisa de um novo código de verificação.';
+
+  @override
+  String get externalSyncClearUseNewCode => 'Usar um novo código';
 }

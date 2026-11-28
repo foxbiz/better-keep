@@ -3717,11 +3717,14 @@ class AppLocalizationsZh extends AppLocalizations {
       '大型资料库可能需要几分钟。你可以关闭此对话框并继续使用 Better Keep。请保持应用打开，直到清理完成。';
 
   @override
-  String get externalSyncClearUnconfirmed => '无法确认清理是否已开始。请获取新验证码后重试。';
-
-  @override
   String get externalSyncClearRateLimited => '请等待几分钟，然后再尝试清理。';
 
   @override
   String get editNote => '编辑笔记';
+
+  @override
+  String get externalSyncClearVerificationRequired => '此次清理需要新的验证码。';
+
+  @override
+  String get externalSyncClearUseNewCode => '使用新验证码';
 }

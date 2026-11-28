@@ -3216,7 +3216,8 @@
   "externalSyncClearWaiting": "Bu sağlayıcının eşitlemesi durduruluyor…",
   "externalSyncClearFinishing": "Temizleme tamamlanıyor…",
   "externalSyncClearWorkingHint": "Büyük kitaplıklar birkaç dakika sürebilir. Bu pencereyi kapatıp Better Keep'i kullanmaya devam edebilirsiniz. Temizleme bitene kadar uygulamayı açık tutun.",
-  "externalSyncClearUnconfirmed": "Temizlemenin başlayıp başlamadığını doğrulayamadık. Yeniden denemek için yeni bir kod isteyin.",
   "externalSyncClearRateLimited": "Birkaç dakika bekleyip temizlemeyi yeniden deneyin.",
-  "editNote": "Notu düzenle"
+  "editNote": "Notu düzenle",
+  "externalSyncClearVerificationRequired": "Bu temizleme işlemi için yeni bir doğrulama kodu gerekiyor.",
+  "externalSyncClearUseNewCode": "Yeni bir kod kullan"
 }

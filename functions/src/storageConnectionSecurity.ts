@@ -15,10 +15,13 @@ export class StorageConnectionError extends Error {
 	constructor(
 		readonly kind:
 			| "denied"
+			| "clear_verification_required"
+			| "clear_code_rejected"
 			| "busy"
 			| "reconnect_required"
 			| "unavailable"
 			| "invalid",
+		readonly retryAfterMs?: number,
 	) {
 		super(`Storage connection ${kind}`);
 	}

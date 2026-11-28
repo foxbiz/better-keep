@@ -9,6 +9,54 @@
 - The website lists help guides at `/help`. The `/web-beta` guide links to the explicit `/app/?channel=beta` invitation and explains how to return to stable using the Beta badge or, if the app opens without the badge, `/app/?channel=stable`. The link requires a valid release manifest.
 - Firebase note restore records `owner_uid` in cache metadata. A fully fetched cache for the current account can collect later commits while individual notes retry. The library checkpoint advances once all cached revisions have been handled or durably queued.
 
+## Provider cleanup recovery
+
+The sync-provider page keeps disabled provider cards with localized loading labels
+visible during session initialization and the first metadata fetch. Account recovery
+guidance appears only after initialization settles without a session.
+
+Clear synced data consumes OTP once for a device-bound operation. `resumeStorageClear`
+revalidates the capability, device, operation and storage epoch without another code;
+failed or restarted clients resume that same operation. A retained operation id and
+server completion receipt let a later retry recognize completion after lost finish
+responses and metadata outages, even if sync has since resumed. Receipts are accepted
+only while ready, never over a newer active clear. A new OTP attempt drops the retained
+id; both receipt and normal finalization reject a different active operation
+observed during completion. Explicit missing-endpoint errors offer a new OTP;
+ambiguous browser/CORS errors and transient outages keep Retry, including an
+unconfirmed begin after verification fallback. A secondary Use a new code action
+appears only after an ambiguous begin/resume failure, not on initial Retry or
+ordinary provider cleanup failures. It only opens verification and never sends or
+clears automatically. Only an explicit
+`clear_verification_required` resume denial offers OTP; generic account/device
+denials and retired connections show recovery guidance with cleanup actions disabled.
+New begins distinguish `clear_code_rejected` from lost account/device access, so
+only a rejected or expired challenge stays in code entry. Code rejection and requests for new OTP verification never
+add a provider reconnect error, including during takeover or finalization races. Rejected codes
+stay in code entry even if another device starts a clear during verification.
+The account-session controller owns the resend deadline, so fallback and dialog
+reopening preserve the remaining cooldown until an acknowledged new begin proves
+its challenge was consumed. OTP throttling and email-delivery errors return a
+relative `retryAfterMs`; the dialog learns that remaining deadline after restart or
+another device’s request. Lost responses retain a conservative 60-second cooldown;
+definitive access rejection does not. Another device still needs OTP to take over.
+Deploy the updated `requestStorageClearOtp` (`retryAfterMs`), `beginStorageClear`
+(code-versus-access errors), and `resumeStorageClear` callables before releasing
+the client retry flow; retain the existing completion-receipt support.
+Drive cleanup sends up to 100 validated library file deletions per multipart batch,
+checks every acknowledgement, and relists between batches; it never deletes the
+shared appDataFolder or another library. Dropbox already deletes the library folder
+with its asynchronous batch API; WebDAV/Nextcloud delete the library collection.
+`npm test -- storage-clear-e2e` runs the real cleanup dialog, controller, crypto,
+provider transports and callable handlers against an isolated demo Firestore
+emulator in Chrome. Identity, email, provider HTTP and the idle engine are test
+fixtures. It covers invalid OTP, partial Drive batches, controller recreation,
+other-device denial, lost begin/finish responses, explicit OTP fallback after an
+internal resume error and all four providers; it does
+not access live provider accounts or qualify provider latency. Use matching Chrome
+and ChromeDriver versions (`CHROME_BINARY` / `CHROMEDRIVER_BINARY` overrides are
+supported by the web integration runner). The suite runs as its own release-checks CI matrix job.
+
 ## External upload throughput and progress
 
 Unreadable attachment sources report source-specific guidance while healthy notes upload; cache/database failures report neutral local-access guidance without assuming low storage. Blocked-source and unlock feedback offer View notes: `sync_issues_page.dart` lists current failed note revisions, hides locked titles, opens the existing editor/PIN dialog, and closes its routes when the owning session changes. Recovery strictly decodes nested sketches and validates readable editor content, including after PIN unlock, before opening a note; registered embed payloads and populated table-cell Deltas (including nested tables) are checked before rendering, while missing attachment files retain their placeholder; embed cardinality is explicitly checked in release and malformed sketches/embeds raise sanitized FormatException; valid legacy formats and opaque PIN sources remain supported without rewriting stored rows. Other readers retain their defaults. The list masks locked titles in SQL and refreshes on relevant model changes or pass completion, not progress ticks. Retry now requests a manual sync and reports its actual returned outcome; duplicate list refreshes preserve that result, while new attempts or changed failures supersede it. Provider details replace retry feedback on substantive connection/error/pending-state changes and guard duplicate requests and retired dialogs. Missing-attachment guidance suggests syncing from the original device rather than inspecting files. No-progress backoff uses a quiet waiting status with Retry now, not an active spinner; the pill fades after three seconds and provider details retain pending status. Outgoing source-read failures retain their sourceRead identity; incoming attachment verification I/O faults remain localStorage. Pending upload checks page through identities/current local revisions without payload decoding or per-item database calls; neutral cancellation preserves upload intent and Free restore attempts. Cleanup never masks the primary error; debug diagnostics include error types only.
@@ -650,4 +698,4 @@ relays public values/evidence and encrypted handoff data, never the code or mast
 Deletion scheduling enters a durable revoking phase before cancellation/sign-in can
 resume; audit triggers handle session revocation and cancellation notifications.
 
-- External clear-data cleanup is scoped to the chosen replica: draining must not wait for another active provider. OTP and epoch fencing remain required. Drive validates listing batches before four concurrent deletes; Dropbox uses asynchronous delete_batch/check (two-second polling, success or missing-root required). The UI shows phases and provider-specific pause wording; after verification, users may close the dialog while account-scoped cleanup continues. Unconfirmed verification requests a fresh code, and Details prioritizes cleanup-specific manual-retry guidance. Verification/drain/finalization steps time out after 45 seconds; cleanup has a five-minute operation deadline and interrupted clears remain retryable without a false success.
+- External clear-data cleanup is scoped to the chosen replica: draining must not wait for another active provider. OTP and epoch fencing remain required. Drive validates listing batches before up to 100 deletes per HTTP batch; Dropbox uses asynchronous delete_batch/check (two-second polling, success or missing-root required). The UI shows phases and provider-specific pause wording; after verification, users may close the dialog while account-scoped cleanup continues. Unconfirmed verification retains Retry; a missing resume endpoint or replaced operation offers a new code, and Details prioritizes cleanup-specific manual-retry guidance. Verification/drain/finalization steps time out after 45 seconds; cleanup has a five-minute operation deadline and interrupted clears remain retryable without a false success.
