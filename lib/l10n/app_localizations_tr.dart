@@ -20,33 +20,18 @@ class AppLocalizationsTr extends AppLocalizations {
   String get syncDownloadingNotes => 'Notlar indiriliyor';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return 'Notlar indiriliyor · $total nottan $done tanesi';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '$countString not';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return 'Notlar yükleniyor · $countString';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return 'Notlar yükleniyor · $total nottan $done tanesi';
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': 'Notlar ekleniyor',
+      'edited': 'Notlar güncelleniyor',
+      'trashed': 'Notlar çöp kutusuna taşınıyor',
+      'restored': 'Notlar geri yükleniyor',
+      'archived': 'Notlar arşivleniyor',
+      'unarchived': 'Notlar arşivden çıkarılıyor',
+      'deleted': 'Notlar siliniyor',
+      'other': 'Değişiklikler kaydediliyor',
+    });
+    return '$_temp0';
   }
 
   @override

@@ -17,42 +17,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get syncCheckingNotes => 'Checking Notes';
 
   @override
-  String get syncDownloadingNotes => 'Downloading Notes';
+  String get syncDownloadingNotes => 'Downloading notes';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return 'Downloading notes · $done of $total';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$countString notes',
-      one: '1 note',
-    );
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': 'Adding notes',
+      'edited': 'Updating notes',
+      'trashed': 'Moving notes to trash',
+      'restored': 'Restoring notes',
+      'archived': 'Archiving notes',
+      'unarchived': 'Unarchiving notes',
+      'deleted': 'Deleting notes',
+      'other': 'Saving changes',
+    });
     return '$_temp0';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return 'Uploading notes · $countString';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return 'Uploading notes · $done of $total';
   }
 
   @override

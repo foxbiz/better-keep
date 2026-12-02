@@ -1,7 +1,6 @@
 import 'package:better_keep/l10n/app_localizations.dart';
 import 'package:better_keep/models/app_progress.dart';
 import 'package:better_keep/services/auth_error_messages.dart';
-import 'package:intl/intl.dart';
 
 extension AuthProgressLocalizations on AuthProgress {
   String localized(AppLocalizations l10n) => switch (this) {
@@ -134,33 +133,9 @@ extension SyncProgressLocalizations on SyncProgress {
   };
 }
 
-final _compactSyncCounts = <String, NumberFormat>{};
-final _exactSyncCounts = <String, NumberFormat>{};
-
-/// Keep compact counts unless rounding would falsely display equal progress.
-String syncTransferCountLabel(
-  AppLocalizations l10n,
-  int done,
-  int total, {
-  bool downloading = false,
-}) {
-  final compact = _compactSyncCounts.putIfAbsent(
-    l10n.localeName,
-    () => NumberFormat.compact(locale: l10n.localeName),
-  );
-  var completed = compact.format(done), expected = compact.format(total);
-  if (done != total && completed == expected) {
-    final exact = _exactSyncCounts.putIfAbsent(
-      l10n.localeName,
-      () => NumberFormat.decimalPattern(l10n.localeName),
-    );
-    completed = exact.format(done);
-    expected = exact.format(total);
-  }
-  return downloading
-      ? l10n.syncDownloadingNotesOfTotal(completed, expected)
-      : l10n.syncUploadingNotesOfTotal(completed, expected);
-}
+/// Mixed or unrecorded changes use the generic saving label.
+String syncNoteChangeLabel(AppLocalizations l10n, NoteChange? change) =>
+    l10n.syncNoteChange(change?.name ?? 'other');
 
 extension NoteTransferLocalizations on NoteTransfer {
   String localized(AppLocalizations l10n) {
@@ -169,10 +144,7 @@ extension NoteTransferLocalizations on NoteTransfer {
     if (stage == NoteTransferStage.downloading) {
       return l10n.syncDownloadingNotes;
     }
-    final expected = total;
-    return expected == null
-        ? l10n.syncUploadingNotes(done)
-        : syncTransferCountLabel(l10n, done, expected);
+    return syncNoteChangeLabel(l10n, change);
   }
 }
 

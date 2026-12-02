@@ -99,7 +99,7 @@ Future<void> upgradeReplicaTables(
     await SyncReplicaStore.createTables(db);
     await SyncAttachmentStore.createTable(db);
     await SyncStatusStore.createTable(db);
-    await SyncMutationJournal.install(db);
+    await SyncMutationJournal.upgradeChangeTracking(db);
   }
   if (oldVersion < 13 && newVersion >= 13) {
     final columns = await db.rawQuery('PRAGMA table_info(replica_cursors)');
@@ -112,6 +112,12 @@ Future<void> upgradeReplicaTables(
   }
   if (oldVersion < 14 && newVersion >= 14) {
     await SyncStatusStore.createTable(db);
+  }
+  if (oldVersion < 15 && newVersion >= 15) {
+    await SyncReplicaStore.createTables(db);
+    await SyncAttachmentStore.createTable(db);
+    await SyncStatusStore.createTable(db);
+    if (oldVersion >= 12) await SyncMutationJournal.upgradeChangeTracking(db);
   }
 }
 

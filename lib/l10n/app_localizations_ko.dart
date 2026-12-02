@@ -19,33 +19,18 @@ class AppLocalizationsKo extends AppLocalizations {
   String get syncDownloadingNotes => '노트 다운로드 중';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return '노트 다운로드 중 · $total개 중 $done개';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '노트 $countString개';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '노트 업로드 중 · $countString개';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return '노트 업로드 중 · $total개 중 $done개';
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': '노트 추가 중',
+      'edited': '노트 업데이트 중',
+      'trashed': '노트를 휴지통으로 이동 중',
+      'restored': '노트 복원 중',
+      'archived': '노트 보관 중',
+      'unarchived': '노트 보관 취소 중',
+      'deleted': '노트 삭제 중',
+      'other': '변경 사항 저장 중',
+    });
+    return '$_temp0';
   }
 
   @override

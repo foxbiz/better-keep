@@ -8,6 +8,7 @@ import 'dart:async';
 
 import 'package:better_keep/services/external_sync/sync_provider_adapter.dart';
 import 'package:better_keep/services/external_sync/sync_limits.dart';
+import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_replica_engine.dart';
 import 'package:better_keep/services/external_sync/sync_replica_store.dart';
 import 'package:better_keep/services/external_sync/sync_revision.dart';
@@ -34,6 +35,18 @@ void main() {
         deleted: deleted,
         payloadObjectId: deleted ? null : objectId,
       );
+  SyncRevision noteRevision(
+    String entityId,
+    int time, {
+    bool deleted = false,
+  }) => SyncRevision(
+    kind: SyncEntityKind.note,
+    entityId: entityId,
+    revisionId: '$entityId-revision-$time${deleted ? '-deleted' : ''}',
+    modifiedAtMicros: time,
+    deleted: deleted,
+    payloadObjectId: deleted ? null : objectId,
+  );
   Future<void> save(SyncRevision value) => db.transaction((txn) async {
     await store.accept(txn, value);
   });
@@ -143,14 +156,14 @@ void main() {
     'legacy SQLite counts only scoped live notes and probes once per database',
     () async {
       final page = SyncChangePage(
-        revisions: [revision(1), revision(2, deleted: true)],
+        revisions: [revision(1), revision(2), noteRevision('note-2', 3)],
         cursor: 'cursor',
         hasMore: false,
       );
       await store.stagePage('first', page);
       final legacy = _LegacyJsonDatabase(db);
       final scoped = SyncReplicaStore(legacy, scope: store.scope);
-      expect(await scoped.incomingNoteCount('first'), 1);
+      expect(await scoped.incomingNoteCount('first'), 2);
       expect(await scoped.incomingNoteCount('second'), 0);
       expect(
         await SyncReplicaStore(
@@ -162,6 +175,180 @@ void main() {
       expect(legacy.probes, 1);
     },
   );
+
+  group('equivalent revisions from another device', () {
+    SyncRevision copy(String id, {int time = 5, String fingerprint = 'same'}) =>
+        SyncRevision(
+          kind: SyncEntityKind.note,
+          entityId: 'note-1',
+          revisionId: id,
+          modifiedAtMicros: time,
+          deleted: false,
+          payloadObjectId: objectId,
+          contentFingerprint: sha256
+              .convert(utf8.encode(fingerprint))
+              .toString(),
+        );
+    final local = copy('revision-z');
+
+    Future<_Adapter> prepare(SyncRevision remote) async {
+      await SyncMutationJournal.install(db);
+      await db.insert(SyncMutationJournal.table, {
+        'kind': 'note',
+        'entity_id': 'note-1',
+        'local_id': '7',
+        'revision_id': local.revisionId,
+        'modified_at_micros': local.modifiedAtMicros,
+        'deleted': 0,
+      });
+      await save(local);
+      final adapter = _Adapter('drive')..incoming = [remote];
+      adapter.objects[objectId] = bytes;
+      return adapter;
+    }
+
+    test('an unpublished local copy adopts the provider identity', () async {
+      final remote = copy('revision-a');
+      expect(local.compareTo(remote), greaterThan(0));
+      final adapter = await prepare(remote);
+      await engine.sync(adapter);
+      expect(adapter.published, isEmpty);
+      expect(await store.pending('drive'), isEmpty);
+      expect(
+        (await store.current(db, SyncEntityKind.note, 'note-1'))!.revisionId,
+        remote.revisionId,
+      );
+      final journal = (await SyncMutationJournal.current(
+        db,
+        SyncEntityKind.note,
+        'note-1',
+      ))!;
+      expect(journal.revisionId, remote.revisionId);
+      expect(journal.localId, '7');
+      expect(await db.query('applied'), isEmpty);
+    });
+
+    test('different content keeps the normal ordering', () async {
+      final adapter = await prepare(copy('revision-a', fingerprint: 'other'));
+      await engine.sync(adapter);
+      expect(adapter.published.single.revisionId, local.revisionId);
+    });
+
+    test('a newer remote edit is applied rather than adopted', () async {
+      final adapter = await prepare(copy('revision-a', time: 6));
+      await engine.sync(adapter);
+      expect(adapter.published, isEmpty);
+      expect(await db.query('applied'), hasLength(1));
+    });
+
+    test('a revision another provider holds is not renamed', () async {
+      await db.transaction((txn) => store.acknowledge(txn, 'dropbox', local));
+      final adapter = await prepare(copy('revision-a'));
+      await engine.sync(adapter);
+      expect(adapter.published.single.revisionId, local.revisionId);
+      expect(
+        (await SyncMutationJournal.current(
+          db,
+          SyncEntityKind.note,
+          'note-1',
+        ))!.revisionId,
+        local.revisionId,
+      );
+    });
+  });
+
+  test('upload progress names a shared local change', () async {
+    await db.execute('''CREATE TABLE replica_local_versions (
+      kind TEXT NOT NULL, entity_id TEXT NOT NULL, local_id TEXT NOT NULL,
+      revision_id TEXT NOT NULL, modified_at_micros INTEGER NOT NULL,
+      deleted INTEGER NOT NULL, change TEXT, PRIMARY KEY(kind, entity_id))''');
+    Future<void> local(String entityId, String change) =>
+        db.insert('replica_local_versions', {
+          'kind': 'note',
+          'entity_id': entityId,
+          'local_id': entityId,
+          'revision_id': '$entityId-local',
+          'modified_at_micros': 1,
+          'deleted': 0,
+          'change': change,
+        });
+    await save(noteRevision('note-a', 1));
+    await save(noteRevision('note-b', 1));
+    await local('note-a', 'archived');
+    await local('note-b', 'archived');
+    expect(await store.pendingNoteChange('drive'), NoteChange.archived);
+
+    final samples = <NoteTransfer>[];
+    engine = SyncReplicaEngine(
+      store: store,
+      content: content,
+      isCurrent: () => active,
+      onProgress: (_, value) => samples.add(value),
+    );
+    await engine.sync(_Adapter('drive'));
+    final uploads = samples.where(
+      (s) => s.stage == NoteTransferStage.uploading,
+    );
+    expect(uploads, isNotEmpty);
+    expect(uploads.every((s) => s.change == NoteChange.archived), true);
+
+    await db.update(
+      'replica_local_versions',
+      {'change': 'edited'},
+      where: 'entity_id = ?',
+      whereArgs: ['note-b'],
+    );
+    expect(await store.pendingNoteChange('other'), isNull);
+    await db.delete(
+      'replica_local_versions',
+      where: 'entity_id = ?',
+      whereArgs: ['note-b'],
+    );
+    expect(await store.pendingNoteChange('other'), isNull);
+    expect(await store.pendingNoteChange('drive'), isNull);
+  });
+
+  test('download progress counts notes rather than staged revisions', () async {
+    final revisions = [
+      noteRevision('note-a', 1),
+      noteRevision('note-a', 2),
+      noteRevision('note-a', 3),
+      noteRevision('note-b', 1),
+      noteRevision('note-b', 2, deleted: true),
+      noteRevision('note-c', 5, deleted: true),
+      noteRevision('note-c', 6),
+      noteRevision('note-d', 4),
+      noteRevision('note-d', 4, deleted: true),
+    ];
+    await store.stagePage(
+      'history',
+      SyncChangePage(revisions: revisions, cursor: 'end', hasMore: false),
+    );
+    expect(await store.incomingNoteCount('history'), 2);
+    expect(
+      await SyncReplicaStore(
+        _LegacyJsonDatabase(db),
+        scope: store.scope,
+      ).incomingNoteCount('history'),
+      2,
+    );
+    await db.delete('replica_inbox');
+
+    final samples = <NoteTransfer>[];
+    engine = SyncReplicaEngine(
+      store: store,
+      content: content,
+      isCurrent: () => active,
+      onProgress: (_, value) => samples.add(value),
+    );
+    await engine.sync(_Adapter('history')..incoming = revisions);
+    final downloads = samples
+        .where((s) => s.stage == NoteTransferStage.downloading)
+        .toList();
+    expect(downloads, isNotEmpty);
+    expect(downloads.every((s) => s.total == 2 && s.done <= 2), true);
+    expect(downloads.last.done, 2);
+  });
 
   test('counts only durable note updates across failure and retry', () async {
     final samples = <NoteTransfer>[];

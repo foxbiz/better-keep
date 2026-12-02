@@ -10,6 +10,7 @@ import '../note_sync_batch.dart';
 import 'sync_cancellation.dart';
 import 'sync_limits.dart';
 import 'sync_provider_adapter.dart';
+import 'sync_mutation_journal.dart';
 import 'sync_replica_store.dart';
 import 'sync_revision.dart';
 
@@ -241,11 +242,13 @@ class SyncReplicaEngine {
     await _applyInbox(adapter);
     if (downloadOnly) return;
     final count = await store.pendingNoteCount(adapter.connectionId);
+    final change = await store.pendingNoteChange(adapter.connectionId);
     _guard();
     await noteBatch.run(
       count,
       (meter) => _publishPending(adapter, preparing, meter),
       stage: NoteTransferStage.uploading,
+      change: change,
       onProgress: (value) => onProgress?.call(adapter, value),
     );
     if (adapter is SyncIndexMaintenance) {
@@ -458,6 +461,17 @@ class SyncReplicaEngine {
     NoteTransferMeter meter,
   ) async {
     (String, String, String)? after;
+    // Progress counts notes: several staged revisions of one note settle once,
+    // as counted by incomingNoteCount.
+    String? entity;
+    SyncRevision? newest;
+    var downloaded = false;
+    void settle() {
+      if (newest case final last? when !last.deleted) {
+        downloaded ? meter.advance() : meter.exclude();
+      }
+    }
+
     while (true) {
       // Commit the first network batch promptly, including after a restart.
       // Later pages retain the normal bulk prefetch throughput.
@@ -472,7 +486,17 @@ class SyncReplicaEngine {
         _guard();
         final countsAsDownload =
             revision.kind == SyncEntityKind.note && !revision.deleted;
-        final before = await store.current(
+        if (revision.kind == SyncEntityKind.note) {
+          if (revision.entityId != entity) {
+            settle();
+            entity = revision.entityId;
+            newest = null;
+            downloaded = false;
+          }
+          final last = newest;
+          if (last == null || revision.compareTo(last) > 0) newest = revision;
+        }
+        var before = await store.current(
           store.database,
           revision.kind,
           revision.entityId,
@@ -480,17 +504,20 @@ class SyncReplicaEngine {
         final preparing = content is PreparingSyncReplicaContent
             ? content as PreparingSyncReplicaContent
             : null;
-        final local = await preparing?.localVersion(
+        var local = await preparing?.localVersion(
           revision.kind,
           revision.entityId,
         );
         _guard();
+        if (await _adoptEquivalent(revision, before)) {
+          before = revision;
+          local = revision;
+        }
         if (local != null &&
             local.compareTo(revision) > 0 &&
             (before == null || local.compareTo(before) > 0)) {
           // The newer edit is not encrypted yet. Do not download obsolete media
           // (which may no longer exist) or allow it to block the winning upload.
-          if (countsAsDownload) meter.exclude();
           continue;
         }
         if (before == null || revision.compareTo(before) > 0) {
@@ -523,24 +550,16 @@ class SyncReplicaEngine {
           if (!deferIdentityConflicts) rethrow;
           // The transaction rolled back. Keep this entry for the strict final
           // pass; never apply or acknowledge its conflicting content.
-          if (countsAsDownload) meter.exclude();
           continue;
         } on SyncLocalMutationPending {
           // Keep the inbox record: a later pass can compare it to the prepared
           // local winner. Other notes and destinations can continue meanwhile.
-          if (countsAsDownload) meter.exclude();
           continue;
         }
         if (applied && application?.didCommit != null) {
           await application!.didCommit!();
         }
-        if (countsAsDownload) {
-          if (applied) {
-            meter.advance();
-          } else {
-            meter.exclude();
-          }
-        }
+        if (countsAsDownload && applied) downloaded = true;
       }
       after = (
         incoming.last.kind.name,
@@ -548,6 +567,53 @@ class SyncReplicaEngine {
         incoming.last.revisionId,
       );
     }
+    settle();
+  }
+
+  /// Devices can hold the same edit under different revision IDs, such as notes
+  /// each device bootstrapped before the mutation journal existed. A local
+  /// revision that no provider has acknowledged, with the same timestamp and
+  /// content as the incoming one, takes the incoming identity instead of
+  /// uploading a duplicate. Published revisions keep the normal ordering.
+  Future<bool> _adoptEquivalent(
+    SyncRevision incoming,
+    SyncRevision? before,
+  ) async {
+    if (before == null ||
+        before.revisionId == incoming.revisionId ||
+        before.modifiedAtMicros != incoming.modifiedAtMicros ||
+        before.deleted != incoming.deleted ||
+        !before.sameFingerprint(incoming)) {
+      return false;
+    }
+    final adopted = await store.database.transaction((txn) async {
+      _guard();
+      final local = await SyncMutationJournal.current(
+        txn,
+        incoming.kind,
+        incoming.entityId,
+      );
+      final current = await store.current(
+        txn,
+        incoming.kind,
+        incoming.entityId,
+      );
+      if (local == null ||
+          local.revisionId != before.revisionId ||
+          current?.revisionId != before.revisionId ||
+          await store.isPublished(txn, before)) {
+        return false;
+      }
+      await store.adoptEquivalent(txn, incoming);
+      await SyncMutationJournal.withoutCapture(
+        txn,
+        () => SyncMutationJournal.received(txn, incoming, local.localId),
+      );
+      _guard();
+      return true;
+    });
+    _guard();
+    return adopted;
   }
 
   Future<void> _prefetchSmallObjects(

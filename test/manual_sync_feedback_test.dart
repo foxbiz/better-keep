@@ -3,6 +3,7 @@ import 'package:better_keep/services/monetization/plan_service.dart';
 import 'package:better_keep/services/monetization/entitlements.dart';
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:better_keep/l10n/app_localizations.dart';
 import 'package:better_keep/components/sync_progress_widget.dart';
@@ -19,6 +20,8 @@ import 'package:better_keep/services/post_sign_in_coordinator.dart';
 import 'package:better_keep/state.dart';
 import 'package:better_keep/utils/manual_sync_refresh.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -78,6 +81,7 @@ void main() {
         done: 1,
         total: 4,
         minutesLeft: null,
+        change: null,
       ),
     );
     await tester.pump();
@@ -103,6 +107,253 @@ void main() {
     await tester.pump(const Duration(milliseconds: 700));
     expect(shaft(), before);
   });
+
+  testWidgets(
+    'compact transfer keeps its width and accessible progress across themes',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 844);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final semantics = tester.ensureSemantics();
+      for (final theme in [
+        ThemeData.light(),
+        ThemeData.dark(),
+        ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: Colors.purple)),
+      ]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: const Scaffold(
+              body: Stack(children: [SyncProgressWidget(bottom: 84)]),
+            ),
+          ),
+        );
+        double? width;
+        for (final done in [1, 25, 99, 100]) {
+          SyncPresentation.instance.value = SyncProgress(
+            SyncPhase.syncing,
+            notes: (
+              stage: NoteTransferStage.uploading,
+              done: done,
+              total: 100,
+              minutesLeft: 3,
+              change: NoteChange.trashed,
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          final pill = tester.getRect(
+            find.byKey(const ValueKey('sync_progress')),
+          );
+          width ??= pill.width;
+          expect(pill.width, width);
+          expect(pill.bottom, lessThanOrEqualTo(760));
+          expect(pill.top, greaterThanOrEqualTo(0));
+          expect(find.text('Moving notes to trash'), findsOneWidget);
+          expect(find.text('About 3 min left'), findsNothing);
+          expect(
+            tester
+                .getSemantics(find.byType(LinearProgressIndicator))
+                .getSemanticsData()
+                .value,
+            '$done%',
+          );
+          expect(
+            find.bySemanticsLabel('Moving notes to trash'),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+        }
+      }
+      await tester.pumpWidget(const SizedBox());
+      semantics.dispose();
+    },
+  );
+
+  group('with the real Material font', () {
+    setUpAll(() async {
+      Directory? fonts;
+      for (
+        Directory? dir = Directory(
+          Platform.environment['FLUTTER_ROOT'] ?? Platform.resolvedExecutable,
+        );
+        dir != null && fonts == null;
+        dir = dir.parent.path == dir.path ? null : dir.parent
+      ) {
+        final candidate = Directory(
+          '${dir.path}/bin/cache/artifacts/material_fonts',
+        );
+        if (candidate.existsSync()) fonts = candidate;
+      }
+      if (fonts == null) {
+        fail(
+          'Roboto not found: run with flutter test or set FLUTTER_ROOT to a '
+          'Flutter SDK with bin/cache/artifacts/material_fonts.',
+        );
+      }
+      final loader = FontLoader('Roboto');
+      for (final name in [
+        'Roboto-Regular.ttf',
+        'Roboto-Medium.ttf',
+        'Roboto-Bold.ttf',
+      ]) {
+        loader.addFont(
+          File('${fonts.path}/$name')
+              .readAsBytes()
+              .then((bytes) => ByteData.sublistView(bytes)),
+        );
+      }
+      await loader.load();
+    });
+
+    for (final bold in [false, true]) {
+      testWidgets('Turkish labels never break inside a word (bold: $bold)', (
+        tester,
+      ) async {
+        tester.view.physicalSize = const Size(320, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        for (final scale in [1.0, 2.0, 3.1]) {
+          for (final change in [...NoteChange.values, null]) {
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: ThemeData(fontFamily: 'Roboto'),
+                locale: const Locale('tr'),
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                home: MediaQuery(
+                  data: MediaQueryData(
+                    size: const Size(320, 844),
+                    textScaler: TextScaler.linear(scale),
+                    boldText: bold,
+                  ),
+                  child: const Scaffold(
+                    body: Stack(children: [SyncProgressWidget(bottom: 84)]),
+                  ),
+                ),
+              ),
+            );
+            SyncPresentation.instance.value = SyncProgress(
+              SyncPhase.syncing,
+              notes: (
+                stage: NoteTransferStage.uploading,
+                done: 99,
+                total: 100,
+                minutesLeft: null,
+                change: change,
+              ),
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(tester.takeException(), isNull);
+            final paragraph = tester
+                .renderObjectList<RenderParagraph>(
+                  find.descendant(
+                    of: find.byKey(const ValueKey('compact_transfer')),
+                    matching: find.byType(RichText),
+                  ),
+                )
+                .first;
+            final text = paragraph.text.toPlainText();
+            double top(int index) => paragraph
+                .getBoxesForSelection(
+                  TextSelection(baseOffset: index, extentOffset: index + 1),
+                )
+                .first
+                .top;
+            double width(String word) {
+              final painter = TextPainter(
+                text: TextSpan(text: word, style: paragraph.text.style),
+                textDirection: TextDirection.ltr,
+                textScaler: paragraph.textScaler,
+              )..layout();
+              final result = painter.width;
+              painter.dispose();
+              return result;
+            }
+
+            final column = tester
+                .getSize(find.byKey(const ValueKey('compact_transfer')))
+                .width;
+            var start = 0;
+            for (final word in text.split(' ')) {
+              final fits = width(word) <= column;
+              for (
+                var index = start + 1;
+                index < start + word.length;
+                index++
+              ) {
+                if (!fits) break;
+                expect(
+                  top(index),
+                  top(index - 1),
+                  reason: '"$word" breaks although it fits, at $scale',
+                );
+              }
+              start += word.length + 1;
+            }
+          }
+        }
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+  });
+
+  for (final scale in [1.0, 3.1]) {
+    testWidgets('Turkish percentage stays accessible and whole at $scale', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(320, 844);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final semantics = tester.ensureSemantics();
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('tr'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const Scaffold(
+            body: Stack(children: [SyncProgressWidget(bottom: 84)]),
+          ),
+        ),
+      );
+      SyncPresentation.instance.value = const SyncProgress(
+        SyncPhase.syncing,
+        notes: (
+          stage: NoteTransferStage.uploading,
+          done: 99,
+          total: 100,
+          minutesLeft: null,
+          change: NoteChange.trashed,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.takeException(), isNull);
+      expect(
+        tester
+            .getSemantics(find.byType(LinearProgressIndicator))
+            .getSemanticsData()
+            .value,
+        '99%',
+      );
+      final label = tester.getRect(find.text('Notlar çöp kutusuna taşınıyor'));
+      final percent = tester.getRect(find.text('%99'));
+      if (scale == 1) {
+        expect(percent.left, greaterThan(label.right));
+      } else {
+        expect(percent.top, greaterThanOrEqualTo(label.bottom));
+      }
+      await tester.pumpWidget(const SizedBox());
+      semantics.dispose();
+    });
+  }
 
   for (final (reason, outcome) in [
     ('localStorage', SyncRefreshOutcome.localStorageFailure),
@@ -299,7 +550,15 @@ void main() {
       ]) {
         NoteSyncService().syncStatus.value = SyncProgress(
           SyncPhase.syncing,
-          notes: (stage: stage, done: 1234, total: 5678, minutesLeft: 3),
+          notes: (
+            stage: stage,
+            done: 1234,
+            total: 5678,
+            minutesLeft: 3,
+            change: stage == NoteTransferStage.uploading
+                ? NoteChange.trashed
+                : null,
+          ),
         );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
@@ -333,17 +592,23 @@ void main() {
           await tester.pump(const Duration(milliseconds: 400));
           expect(shaft(), isNot(before), reason: 'Upload animation moves');
         }
-        final count = tester.getRect(
-          find.text(
-            '${uploading ? 'Uploading' : 'Downloading'} notes · 1.23K of 5.68K',
-          ),
+        final label = tester.getRect(
+          find.text(uploading ? 'Moving notes to trash' : 'Downloading notes'),
         );
-        final eta = tester.getRect(find.text('About 3 min left'));
+        final percent = tester.getRect(find.text('21%'));
         final progressBar = tester.getRect(
           find.byType(LinearProgressIndicator),
         );
-        expect(eta.top, greaterThanOrEqualTo(count.bottom));
-        expect(progressBar.top, greaterThanOrEqualTo(eta.bottom));
+        expect(find.text('About 3 min left'), findsNothing);
+        expect(find.textContaining('1.23K'), findsNothing);
+        expect(
+          percent.left > label.right || percent.top >= label.bottom,
+          isTrue,
+          reason: 'Percentage sits beside the label or below whole words',
+        );
+        expect(progressBar.top, greaterThanOrEqualTo(label.bottom));
+        expect(progressBar.top, greaterThanOrEqualTo(percent.bottom));
+        expect(progressBar.height, 3);
         expect(find.text('21%'), findsOneWidget);
         final bar = tester.widget<LinearProgressIndicator>(
           find.byType(LinearProgressIndicator),
@@ -358,10 +623,16 @@ void main() {
         expect(tester.takeException(), isNull);
         NoteSyncService().syncStatus.value = SyncProgress(
           SyncPhase.syncing,
-          notes: (stage: stage, done: 1233, total: 1234, minutesLeft: 1),
+          notes: (
+            stage: stage,
+            done: 1233,
+            total: 1234,
+            minutesLeft: 1,
+            change: null,
+          ),
         );
         await tester.pump();
-        expect(find.textContaining('1,233 of 1,234'), findsOneWidget);
+        expect(find.text('99%'), findsOneWidget);
         final exactPill = tester.getRect(
           find.byKey(const ValueKey('sync_progress')),
         );
@@ -721,6 +992,7 @@ void main() {
         done: 4,
         total: 5,
         minutesLeft: 1,
+        change: null,
       ),
     );
     await mountFeedback(tester);

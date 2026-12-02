@@ -16,6 +16,23 @@ void main() {
     home: child,
   );
 
+  test('every translated catalog can be selected in the app', () {
+    expect(
+      betterKeepSupportedLocales.map((locale) => locale.languageCode).toSet(),
+      AppLocalizations.supportedLocales
+          .map((locale) => locale.languageCode)
+          .toSet(),
+    );
+  });
+
+  testWidgets('Turkish resolves to its own catalog', (tester) async {
+    final tr = lookupAppLocalizations(const Locale('tr'));
+    await tester.pumpWidget(host(const HelpPage(), const Locale('tr')));
+
+    expect(find.text(tr.faqCreateNoteQuestion), findsOneWidget);
+    expect(find.text('How do I create a new note?'), findsNothing);
+  });
+
   testWidgets('help content is translated in a non-English locale', (
     tester,
   ) async {

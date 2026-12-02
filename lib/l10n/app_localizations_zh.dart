@@ -19,33 +19,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get syncDownloadingNotes => '正在下载笔记';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return '正在下载笔记 · 已完成 $done 条，共 $total 条';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '共 $countString 条笔记';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '正在上传笔记 · $countString 条';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return '正在上传笔记 · 已完成 $done 条，共 $total 条';
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': '正在添加笔记',
+      'edited': '正在更新笔记',
+      'trashed': '正在将笔记移至回收站',
+      'restored': '正在恢复笔记',
+      'archived': '正在归档笔记',
+      'unarchived': '正在取消归档笔记',
+      'deleted': '正在删除笔记',
+      'other': '正在保存更改',
+    });
+    return '$_temp0';
   }
 
   @override

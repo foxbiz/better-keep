@@ -4,6 +4,7 @@ import 'package:better_keep/utils/manual_sync_refresh.dart';
 import 'package:better_keep/services/monetization/plan_service.dart';
 
 import 'dart:async';
+import 'dart:math' show max;
 
 import 'dart:ui';
 
@@ -233,13 +234,8 @@ class SyncContentProgress extends StatelessWidget {
                   ),
                 ),
               if (progress.notes case final transfer?
-                  when (transfer.stage == NoteTransferStage.downloading ||
-                          transfer.stage == NoteTransferStage.uploading) &&
-                      transfer.fraction != null)
-                _TransferProgress(
-                  transfer,
-                  showTotal: transfer.stage == NoteTransferStage.downloading,
-                ),
+                  when _showsTransfer(transfer))
+                _TransferProgress(transfer),
             ],
           ],
         ),
@@ -248,23 +244,144 @@ class SyncContentProgress extends StatelessWidget {
   );
 }
 
-class _TransferProgress extends StatelessWidget {
-  const _TransferProgress(this.transfer, {this.showTotal = false});
-  static final _percentFormats = <String, NumberFormat>{};
+final _percentFormats = <String, NumberFormat>{};
+
+int _percent(NoteTransfer transfer) =>
+    (100 * transfer.done ~/ transfer.total!).clamp(0, 100);
+
+String _percentage(BuildContext context, NoteTransfer transfer) {
+  final locale = Localizations.localeOf(context).toString();
+  return _percentFormats
+      .putIfAbsent(locale, () => NumberFormat.percentPattern(locale))
+      .format(_percent(transfer) / 100);
+}
+
+/// Progress semantics must be a number or end with %, while some locales put
+/// the sign first ("%25"). Screen readers localize this value themselves.
+String _semanticPercentage(NoteTransfer transfer) => '${_percent(transfer)}%';
+
+bool _showsTransfer(NoteTransfer? transfer) =>
+    transfer != null &&
+    (transfer.stage == NoteTransferStage.downloading ||
+        transfer.stage == NoteTransferStage.uploading) &&
+    transfer.fraction != null;
+
+/// The status pill's transfer: the label with the percentage beside it, or
+/// below it when a word of the label could not fit, above a thin bar. The width
+/// is fixed so the pill does not resize as progress changes.
+class _CompactTransfer extends StatelessWidget {
+  const _CompactTransfer(this.label, this.transfer, {required this.style});
+  final String label;
   final NoteTransfer transfer;
-  final bool showTotal;
+  final TextStyle? style;
 
   @override
   Widget build(BuildContext context) {
+    final percentage = _percentage(context, transfer);
+    return SizedBox(
+      key: const ValueKey('compact_transfer'),
+      width: 200,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final percentStyle = (style ?? const TextStyle()).copyWith(
+                fontFeatures: const [FontFeature.tabularFigures()],
+              );
+              final percentText = ExcludeSemantics(
+                child: Text(percentage, style: percentStyle),
+              );
+              final beside =
+                  _longestWordWidth(context, label) +
+                      8 +
+                      _textWidth(
+                        context,
+                        _percentage100(context),
+                        percentStyle,
+                      ) <=
+                  constraints.maxWidth;
+              if (!beside) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(label, style: style),
+                    Align(alignment: Alignment.centerRight, child: percentText),
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(child: Text(label, style: style)),
+                  const SizedBox(width: 8),
+                  percentText,
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 4),
+          LinearProgressIndicator(
+            value: transfer.fraction,
+            semanticsValue: _semanticPercentage(transfer),
+            minHeight: 3,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The widest percentage this pill can show, so the layout does not switch
+  /// as progress changes.
+  String _percentage100(BuildContext context) {
     final locale = Localizations.localeOf(context).toString();
-    final percent = (100 * transfer.done ~/ transfer.total!).clamp(0, 100);
-    final percentage = _percentFormats
+    return _percentFormats
         .putIfAbsent(locale, () => NumberFormat.percentPattern(locale))
-        .format(percent / 100);
-    final total = context.l10n.syncTotalNotes(transfer.total!);
-    final detail = showTotal
-        ? total
-        : transfer.minutesLeft == null
+        .format(1);
+  }
+
+  /// Kana and Han text may break between any characters, so each counts alone.
+  static final _unbreakable = RegExp(
+    r'[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef]|[^\s\u3040-\u30ff\u3400-\u9fff\uff00-\uffef]+',
+  );
+
+  double _longestWordWidth(BuildContext context, String text) => _unbreakable
+      .allMatches(text)
+      .map((word) => _textWidth(context, word[0]!, style))
+      .fold(0, max);
+
+  double _textWidth(BuildContext context, String text, TextStyle? style) {
+    var effective = DefaultTextStyle.of(context).style.merge(style);
+    if (MediaQuery.boldTextOf(context)) {
+      effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
+    }
+    effective = effective.copyWith(
+      letterSpacing: MediaQuery.maybeLetterSpacingOverrideOf(context),
+      wordSpacing: MediaQuery.maybeWordSpacingOverrideOf(context),
+    );
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: effective),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+}
+
+class _TransferProgress extends StatelessWidget {
+  const _TransferProgress(this.transfer);
+  final NoteTransfer transfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final percentage = _percentage(context, transfer);
+    final detail = transfer.minutesLeft == null
         ? null
         : context.l10n.syncEstimatedMinutes(transfer.minutesLeft!);
     return SizedBox(
@@ -297,7 +414,7 @@ class _TransferProgress extends StatelessWidget {
             const SizedBox(height: 4),
             LinearProgressIndicator(
               value: transfer.fraction,
-              semanticsValue: percentage,
+              semanticsValue: _semanticPercentage(transfer),
               borderRadius: BorderRadius.circular(4),
             ),
           ],
@@ -352,6 +469,10 @@ class _SyncProgressCard extends StatelessWidget {
     };
 
     final statusText = _buildStatusText(context);
+    final statusStyle = theme.textTheme.bodySmall?.copyWith(
+      fontWeight: FontWeight.w500,
+      color: accentColor,
+    );
     final actionLabel = syncStatus.hasNoteIssues
         ? context.l10n.syncViewNotes
         : syncStatus.phase == SyncPhase.retryScheduled
@@ -380,26 +501,15 @@ class _SyncProgressCard extends StatelessWidget {
                 _buildStateIcon(accentColor, messageType),
                 const SizedBox(width: 10),
                 Flexible(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
+                  child: switch (syncStatus.notes) {
+                    final transfer? when _showsTransfer(transfer) =>
+                      _CompactTransfer(
                         statusText,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w500,
-                          color: accentColor,
-                        ),
+                        transfer,
+                        style: statusStyle,
                       ),
-                      if (syncStatus.notes case final transfer?
-                          when (transfer.stage ==
-                                      NoteTransferStage.downloading ||
-                                  transfer.stage ==
-                                      NoteTransferStage.uploading) &&
-                              transfer.fraction != null)
-                        _TransferProgress(transfer),
-                    ],
-                  ),
+                    _ => Text(statusText, style: statusStyle),
+                  },
                 ),
                 // Animated refresh button (fades in/out)
                 AnimatedSize(
@@ -444,15 +554,8 @@ class _SyncProgressCard extends StatelessWidget {
       return context.l10n.syncFailedCount(failedCount);
     }
     if (syncStatus.notes case final transfer?
-        when isSyncing &&
-            transfer.stage == NoteTransferStage.downloading &&
-            transfer.fraction != null) {
-      return syncTransferCountLabel(
-        context.l10n,
-        transfer.done,
-        transfer.total!,
-        downloading: true,
-      );
+        when isSyncing && _showsTransfer(transfer)) {
+      return transfer.localized(context.l10n);
     }
     if (!syncStatus.isEmpty) {
       return syncStatus.localized(

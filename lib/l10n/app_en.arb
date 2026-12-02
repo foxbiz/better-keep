@@ -1,15 +1,9 @@
 {
   "syncCheckingLibraryHint": "Large libraries can take a few minutes.",
   "syncCheckingNotes": "Checking Notes",
-  "syncDownloadingNotes": "Downloading Notes",
-  "syncDownloadingNotesOfTotal": "Downloading notes · {done} of {total}",
-  "@syncDownloadingNotesOfTotal": { "placeholders": { "done": { "type": "String" }, "total": { "type": "String" } } },
-  "syncTotalNotes": "{count, plural, =1{1 note} other{{count} notes}}",
-  "@syncTotalNotes": { "placeholders": { "count": { "type": "int", "format": "compact" } } },
-  "syncUploadingNotes": "Uploading notes · {count}",
-  "syncUploadingNotesOfTotal": "Uploading notes · {done} of {total}",
-  "@syncUploadingNotes": { "placeholders": { "count": { "type": "int", "format": "compact" } } },
-  "@syncUploadingNotesOfTotal": { "placeholders": { "done": { "type": "String" }, "total": { "type": "String" } } },
+  "syncDownloadingNotes": "Downloading notes",
+  "syncNoteChange": "{change, select, created{Adding notes} edited{Updating notes} trashed{Moving notes to trash} restored{Restoring notes} archived{Archiving notes} unarchived{Unarchiving notes} deleted{Deleting notes} other{Saving changes}}",
+  "@syncNoteChange": { "placeholders": { "change": { "type": "String" } } },
   "syncEstimatedMinutes": "{minutes, plural, =0{Less than a minute left} other{About {minutes} min left}}",
   "@syncEstimatedMinutes": {
     "placeholders": {

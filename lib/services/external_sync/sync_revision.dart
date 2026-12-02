@@ -70,10 +70,16 @@ class SyncRevision extends SyncVersion {
       entityId == other.entityId &&
       compareTo(other) == 0 &&
       (contentFingerprint != null && other.contentFingerprint != null
-          ? contentFingerprint == other.contentFingerprint ||
-                legacyContentFingerprints.contains(other.contentFingerprint) ||
-                other.legacyContentFingerprints.contains(contentFingerprint)
+          ? sameFingerprint(other)
           : encode() == other.encode());
+
+  /// Keyed plaintext equality, independent of revision identity.
+  bool sameFingerprint(SyncRevision other) =>
+      contentFingerprint != null &&
+      other.contentFingerprint != null &&
+      (contentFingerprint == other.contentFingerprint ||
+          legacyContentFingerprints.contains(other.contentFingerprint) ||
+          other.legacyContentFingerprints.contains(contentFingerprint));
 
   @override
   Map<String, Object?> toJson() => {
