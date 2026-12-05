@@ -290,6 +290,7 @@ void main() {
             done: 1,
             total: 4,
             minutesLeft: null,
+            change: null,
           ),
         );
         final glyph = find.descendant(
@@ -779,7 +780,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byType(SnackBar),
-          matching: find.text('Downloading Notes'),
+          matching: find.text('Downloading notes'),
         ),
         findsOneWidget,
       );

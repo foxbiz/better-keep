@@ -72,11 +72,26 @@ enum ExportPhase {
 
 enum NoteTransferStage { checking, checkingUpdates, downloading, uploading }
 
+/// The kind of local change being uploaded, recorded by the mutation journal.
+enum NoteChange {
+  created,
+  edited,
+  trashed,
+  restored,
+  archived,
+  unarchived,
+  deleted;
+
+  static NoteChange? parse(String? value) =>
+      values.where((change) => change.name == value).firstOrNull;
+}
+
 typedef NoteTransfer = ({
   NoteTransferStage stage,
   int done,
   int? total,
   int? minutesLeft,
+  NoteChange? change,
 });
 
 extension NoteTransferFraction on NoteTransfer {
@@ -95,6 +110,7 @@ class NoteTransferMeter {
     this.total,
     this.publish, {
     Duration Function()? elapsed,
+    this.change,
   }) {
     final clock = Stopwatch()..start();
     _elapsed = elapsed ?? (() => clock.elapsed);
@@ -103,6 +119,7 @@ class NoteTransferMeter {
 
   final NoteTransferStage stage;
   final int? total;
+  final NoteChange? change;
   final void Function(NoteTransfer) publish;
   late final Duration Function() _elapsed;
   Duration _last = Duration.zero;
@@ -153,7 +170,13 @@ class NoteTransferMeter {
     _publishedItems = _done + _excluded;
     final expected = total;
     if (expected == null) {
-      publish((stage: stage, done: _done, total: null, minutesLeft: null));
+      publish((
+        stage: stage,
+        done: _done,
+        total: null,
+        minutesLeft: null,
+        change: change,
+      ));
       return;
     }
     final eligible = expected - _excluded;
@@ -175,6 +198,7 @@ class NoteTransferMeter {
       done: stage == NoteTransferStage.downloading ? _publishedItems : _done,
       total: stage == NoteTransferStage.downloading ? total : knownTotal,
       minutesLeft: minutes,
+      change: change,
     ));
   }
 }

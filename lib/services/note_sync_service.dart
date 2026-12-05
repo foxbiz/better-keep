@@ -2175,7 +2175,25 @@ class NoteSyncService {
       (meter) => _pushPendingNotes(pendingSyncs, meter),
       stage: NoteTransferStage.uploading,
       onProgress: _reportNoteProgress,
+      change: await _pendingChange(pendingSyncs),
     );
+  }
+
+  Future<NoteChange?> _pendingChange(List<NoteSyncTrack> pendingSyncs) async {
+    try {
+      final recorded = await SyncMutationJournal.commonNoteChange(
+        AppState.db,
+        pendingSyncs.map((sync) => sync.localId),
+      );
+      if (recorded != null) return recorded;
+    } catch (error) {
+      AppLogger.log(
+        '[SYNC] PUSH: change summary unavailable (${error.runtimeType})',
+      );
+    }
+    return pendingSyncs.every((sync) => sync.action == SyncAction.delete)
+        ? NoteChange.deleted
+        : null;
   }
 
   Future<void> _pushPendingNotes(

@@ -19,33 +19,18 @@ class AppLocalizationsJa extends AppLocalizations {
   String get syncDownloadingNotes => 'ノートをダウンロード中';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return 'ノートをダウンロード中 · $total 件中 $done 件';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '$countString 件のノート';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return 'ノートをアップロード中 · $countString 件';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return 'ノートをアップロード中 · $total 件中 $done 件';
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': 'ノートを追加中',
+      'edited': 'ノートを更新中',
+      'trashed': 'ノートをゴミ箱に移動中',
+      'restored': 'ノートを復元中',
+      'archived': 'ノートをアーカイブ中',
+      'unarchived': 'ノートのアーカイブを解除中',
+      'deleted': 'ノートを削除中',
+      'other': '変更を保存中',
+    });
+    return '$_temp0';
   }
 
   @override

@@ -1,5 +1,6 @@
 import 'package:audioplayers/audioplayers.dart';
 import 'package:better_keep/components/duo_safe_area.dart';
+import 'package:better_keep/l10n/app_localization_config.dart';
 import 'package:better_keep/l10n/app_localizations.dart';
 import 'package:better_keep/pages/about_page.dart';
 import 'package:better_keep/pages/help_page.dart';
@@ -200,6 +201,8 @@ class _SettingsState extends State<Settings> {
         return 'Bahasa Indonesia';
       case 'pt':
         return 'Português (Brazil)';
+      case 'tr':
+        return 'Türkçe (Turkish)';
       case 'zh':
         return '中文 (Chinese)';
       default:
@@ -208,15 +211,7 @@ class _SettingsState extends State<Settings> {
   }
 
   void _showLanguagePicker() {
-    final supportedLocales = [
-      null, // System default
-      const Locale('en'),
-      const Locale('ja'),
-      const Locale('ko'),
-      const Locale('id'),
-      const Locale('pt', 'BR'),
-      const Locale('zh'),
-    ];
+    final supportedLocales = <Locale?>[null, ...betterKeepSupportedLocales];
 
     showModalBottomSheet(
       context: context,

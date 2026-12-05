@@ -88,61 +88,77 @@ void main() {
         done: 0,
         total: null,
         minutesLeft: null,
+        change: null,
       );
       const updates = (
         stage: NoteTransferStage.checkingUpdates,
         done: 0,
         total: null,
         minutesLeft: null,
+        change: null,
       );
       expect(initial.localized(l10n), l10n.syncCheckingNotes);
       expect(updates.localized(l10n), l10n.syncing);
     }
   });
 
-  test('upload counts use compact locale numbers and argument order', () {
-    const transfer = (
-      stage: NoteTransferStage.uploading,
-      done: 1234,
-      total: 5678,
-      minutesLeft: null,
+  test('transfer labels carry no note counts', () {
+    for (final stage in [
+      NoteTransferStage.downloading,
+      NoteTransferStage.uploading,
+    ]) {
+      final transfer = (
+        stage: stage,
+        done: 1234,
+        total: 5678,
+        minutesLeft: null,
+        change: null,
+      );
+      for (final l10n in [en, ja]) {
+        expect(transfer.localized(l10n), isNot(matches(RegExp(r'\d'))));
+      }
+    }
+    expect(
+      (
+        stage: NoteTransferStage.downloading,
+        done: 1,
+        total: 2,
+        minutesLeft: null,
+        change: null,
+      ).localized(en),
+      'Downloading notes',
     );
-    expect(transfer.localized(en), 'Uploading notes · 1.23K of 5.68K');
-    expect(transfer.localized(ja), 'ノートをアップロード中 · 5678 件中 1234 件');
   });
 
-  test(
-    'download pill counts use compact locale numbers and argument order',
-    () {
-      expect(
-        syncTransferCountLabel(en, 1234, 5678, downloading: true),
-        'Downloading notes · 1.23K of 5.68K',
+  test('upload labels name the local change in every locale', () {
+    final labels = {
+      NoteChange.created: 'Adding notes',
+      NoteChange.edited: 'Updating notes',
+      NoteChange.trashed: 'Moving notes to trash',
+      NoteChange.restored: 'Restoring notes',
+      NoteChange.archived: 'Archiving notes',
+      NoteChange.unarchived: 'Unarchiving notes',
+      NoteChange.deleted: 'Deleting notes',
+    };
+    for (final MapEntry(key: change, value: label) in labels.entries) {
+      final transfer = (
+        stage: NoteTransferStage.uploading,
+        done: 1,
+        total: 3,
+        minutesLeft: null,
+        change: change,
       );
-      expect(
-        syncTransferCountLabel(ja, 1234, 5678, downloading: true),
-        'ノートをダウンロード中 · 5678 件中 1234 件',
-      );
-    },
-  );
-
-  test(
-    'rounded-equal transfer counts use exact locale numbers until complete',
-    () {
-      for (final downloading in [false, true]) {
-        final label = syncTransferCountLabel(
-          en,
-          1233,
-          1234,
-          downloading: downloading,
-        );
-        expect(label, contains('1,233 of 1,234'));
-        expect(
-          syncTransferCountLabel(en, 1234, 1234, downloading: downloading),
-          contains('1.23K of 1.23K'),
-        );
-      }
-    },
-  );
+      expect(transfer.localized(en), label);
+    }
+    for (final locale in AppLocalizations.supportedLocales) {
+      final l10n = lookupAppLocalizations(locale);
+      final names = {
+        for (final change in [null, ...NoteChange.values])
+          syncNoteChangeLabel(l10n, change),
+      };
+      expect(names, hasLength(NoteChange.values.length + 1));
+    }
+  });
 
   test('local storage failures have distinct translated guidance', () {
     for (final locale in AppLocalizations.supportedLocales) {

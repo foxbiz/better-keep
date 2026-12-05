@@ -1686,6 +1686,76 @@ void main() {
     );
   });
 
+  for (final downloadOnlyFirst in [false, true]) {
+    test(
+      'a second device joining a filled provider does not re-upload bootstrapped notes${downloadOnlyFirst ? ' after a download-only restore' : ''}',
+      () async {
+        final photoA = await a.source('photo.png', [1, 2, 3]);
+        final photoB = await b.source('download.bin', [1, 2, 3]);
+        Map<String, dynamic> photo(String path, String thumbnail) => {
+          'id': 'photo-id',
+          'type': 'image',
+          'data': {
+            'src': path,
+            'size': 3,
+            'index': 0,
+            'aspectRatio': '1:1',
+            'lastModified': '',
+            'blurredThumbnail': thumbnail,
+          },
+        };
+        await a.note(attachments: [photo(photoA, 'generated-a')]);
+        await b.note(attachments: [photo(photoB, 'generated-b')]);
+        // Each device bootstraps its existing notes with its own random identity.
+        for (final (device, id) in [
+          (a, '00000000-0000-4000-8000-000000000000'),
+          (b, 'ffffffff-ffff-4fff-bfff-ffffffffffff'),
+        ]) {
+          await device.db.delete(SyncMutationJournal.table);
+          await SyncMutationJournal.install(device.db);
+          await device.db.update(SyncMutationJournal.table, {
+            'revision_id': id,
+          });
+        }
+        final first = (await SyncMutationJournal.pending(
+          a.db,
+          a.store.scope,
+        )).single;
+        final second = (await SyncMutationJournal.pending(
+          b.db,
+          b.store.scope,
+        )).single;
+        expect(second.modifiedAtMicros, first.modifiedAtMicros);
+        expect(second.compareTo(first), greaterThan(0));
+
+        final drive = _Remote('drive');
+        await a.engine.sync(drive);
+        expect(drive.publishCalls, 1);
+        if (downloadOnlyFirst) {
+          await b.engine.sync(drive, downloadOnly: true);
+          expect(drive.publishCalls, 1);
+        }
+        await b.engine.sync(drive);
+        expect(drive.publishCalls, 1);
+        expect(drive.revisions.single.revisionId, first.revisionId);
+        expect(await b.store.pending('drive'), isEmpty);
+        expect(
+          (await SyncMutationJournal.current(
+            b.db,
+            SyncEntityKind.note,
+            'note-id',
+          ))!.revisionId,
+          first.revisionId,
+        );
+        expect((await b.db.query('note')).single['id'], 1);
+        await b.engine.sync(drive);
+        await a.engine.sync(drive);
+        expect(drive.publishCalls, 1);
+        expect(await a.store.pending('drive'), isEmpty);
+      },
+    );
+  }
+
   test('authenticated payload cannot claim another body fingerprint', () async {
     await a.note();
     final remote = _Remote('drive');

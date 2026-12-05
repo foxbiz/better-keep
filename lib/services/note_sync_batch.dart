@@ -43,6 +43,7 @@ class NoteSyncBatch {
     NoteTransferStage stage = NoteTransferStage.downloading,
     Future<bool> Function()? isEmptyLibrary,
     void Function(NoteTransfer)? onProgress,
+    NoteChange? change,
   }) async {
     final generation = _generation;
     var showRestore = false;
@@ -77,7 +78,7 @@ class NoteSyncBatch {
           if (identical(_runs.first, run)) _progress.value = value;
         }
         onProgress?.call(value);
-      });
+      }, change: change);
       await work(meter);
       meter.flush();
     } finally {

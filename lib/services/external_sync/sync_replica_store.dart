@@ -1,3 +1,4 @@
+import 'package:better_keep/models/app_progress.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'sync_mutation_journal.dart';
@@ -35,7 +36,13 @@ class SyncReplicaStore {
     await db.execute('''CREATE TABLE IF NOT EXISTS replica_cursors (
       scope TEXT NOT NULL, connection_id TEXT NOT NULL, cursor TEXT, checked_notes INTEGER,
       PRIMARY KEY(scope, connection_id))''');
+    await createIndexes(db);
   }
+
+  /// Lets [isPublished] find an acknowledgement without knowing the connection.
+  static Future<void> createIndexes(DatabaseExecutor db) =>
+      db.execute('''CREATE INDEX IF NOT EXISTS replica_acknowledgements_revision
+    ON replica_acknowledgements(scope, kind, entity_id, revision_id)''');
 
   /// Queued atomically with an acknowledgement after a remote commit. A crash
   /// or temporary Firebase failure cannot lose the notification obligation.
@@ -91,15 +98,38 @@ class SyncReplicaStore {
       _checkIdentity(existing, incoming);
       if (incoming.compareTo(existing) <= 0) return false;
     }
-    await txn.insert('replica_entities', {
-      'scope': scope,
-      'kind': incoming.kind.name,
-      'entity_id': incoming.entityId,
-      'revision_id': incoming.revisionId,
-      'revision': incoming.encode(),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _setCurrent(txn, incoming);
     return true;
   }
+
+  /// Replaces the current revision with an equivalent one under another
+  /// identity. Callers must have verified equal timestamp and content.
+  Future<void> adoptEquivalent(Transaction txn, SyncRevision revision) =>
+      _setCurrent(txn, revision);
+
+  Future<void> _setCurrent(Transaction txn, SyncRevision revision) =>
+      txn.insert('replica_entities', {
+        'scope': scope,
+        'kind': revision.kind.name,
+        'entity_id': revision.entityId,
+        'revision_id': revision.revisionId,
+        'revision': revision.encode(),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// Whether any provider connection has acknowledged this exact revision.
+  Future<bool> isPublished(DatabaseExecutor db, SyncRevision revision) async =>
+      (await db.query(
+        'replica_acknowledgements',
+        columns: ['revision_id'],
+        where: 'scope = ? AND kind = ? AND entity_id = ? AND revision_id = ?',
+        whereArgs: [
+          scope,
+          revision.kind.name,
+          revision.entityId,
+          revision.revisionId,
+        ],
+        limit: 1,
+      )).isNotEmpty;
 
   static const _pendingFrom = '''
       FROM replica_entities e
@@ -117,13 +147,52 @@ class SyncReplicaStore {
         ),
       )!;
 
+  /// The local change shared by every pending note, or null when the changes
+  /// differ or any pending note has no recorded change.
+  Future<NoteChange?> pendingNoteChange(String connectionId) async {
+    if (!await SyncMutationJournal.isInstalled(database)) return null;
+    final rows = await database.rawQuery(
+      '''SELECT COUNT(*) AS notes,
+        COUNT(DISTINCT COALESCE(v.change, '')) AS kinds,
+        MIN(COALESCE(v.change, '')) AS change
+      FROM (SELECT e.entity_id $_pendingFrom AND e.kind = ?) p
+      LEFT JOIN ${SyncMutationJournal.table} v
+        ON v.kind = ? AND v.entity_id = p.entity_id''',
+      [connectionId, scope, SyncEntityKind.note.name, SyncEntityKind.note.name],
+    );
+    final row = rows.single;
+    if (row['notes'] == 0 || row['kinds'] != 1) return null;
+    return NoteChange.parse(row['change'] as String?);
+  }
+
+  /// Counts notes, not revisions: a provider listing can stage several
+  /// immutable revisions of one note. A note counts when its newest staged
+  /// revision is live, matching [SyncVersion.compareTo].
   Future<int> incomingNoteCount(String connectionId) async {
     if (_missingJsonExtract[database] != true) {
       try {
         return Sqflite.firstIntValue(
           await database.rawQuery(
-            "SELECT COUNT(*) FROM replica_inbox WHERE scope = ? AND connection_id = ? "
-            "AND kind = ? AND json_extract(revision, '\$.deleted') = 0",
+            r"""SELECT COUNT(*) FROM replica_inbox i
+            WHERE i.scope = ? AND i.connection_id = ? AND i.kind = ?
+            AND json_extract(i.revision, '$.deleted') = 0
+            AND NOT EXISTS (
+              SELECT 1 FROM replica_inbox n
+              WHERE n.scope = i.scope AND n.connection_id = i.connection_id
+              AND n.kind = i.kind AND n.entity_id = i.entity_id
+              AND (
+                json_extract(n.revision, '$.modifiedAtMicros') >
+                  json_extract(i.revision, '$.modifiedAtMicros')
+                OR (
+                  json_extract(n.revision, '$.modifiedAtMicros') =
+                    json_extract(i.revision, '$.modifiedAtMicros')
+                  AND (
+                    json_extract(n.revision, '$.deleted') != 0
+                    OR n.revision_id > i.revision_id
+                  )
+                )
+              )
+            )""",
             [scope, connectionId, SyncEntityKind.note.name],
           ),
         )!;
@@ -135,17 +204,31 @@ class SyncReplicaStore {
       }
     }
     final rows = await database.rawQueryCursor(
-      'SELECT revision FROM replica_inbox WHERE scope = ? AND connection_id = ? AND kind = ?',
+      'SELECT revision FROM replica_inbox WHERE scope = ? AND connection_id = ? AND kind = ? '
+      'ORDER BY entity_id',
       [scope, connectionId, SyncEntityKind.note.name],
       bufferSize: 256,
     );
     var count = 0;
+    SyncRevision? newest;
+    void settle() {
+      if (newest case final last? when !last.deleted) count++;
+    }
+
     try {
       while (await rows.moveNext()) {
-        if (!SyncRevision.decode(rows.current['revision'] as String).deleted) {
-          count++;
+        final revision = SyncRevision.decode(
+          rows.current['revision'] as String,
+        );
+        final last = newest;
+        if (last != null && last.entityId != revision.entityId) {
+          settle();
+          newest = revision;
+        } else if (last == null || revision.compareTo(last) > 0) {
+          newest = revision;
         }
       }
+      settle();
     } finally {
       await rows.close();
     }

@@ -20,39 +20,18 @@ class AppLocalizationsPt extends AppLocalizations {
   String get syncDownloadingNotes => 'Baixando notas';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return 'Baixando notas · $done de $total';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$countString notas',
-      one: '1 nota',
-    );
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': 'Adicionando notas',
+      'edited': 'Atualizando notas',
+      'trashed': 'Movendo notas para a lixeira',
+      'restored': 'Restaurando notas',
+      'archived': 'Arquivando notas',
+      'unarchived': 'Desarquivando notas',
+      'deleted': 'Excluindo notas',
+      'other': 'Salvando alterações',
+    });
     return '$_temp0';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return 'Enviando notas · $countString';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return 'Enviando notas · $done de $total';
   }
 
   @override

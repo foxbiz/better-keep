@@ -97,9 +97,13 @@ void main() {
       for (final show in [true, false]) {
         AppState.set('show_sync_progress', show);
         await tester.pump();
-        expect(find.text('24 notes'), show ? findsOneWidget : findsNothing);
+        expect(
+          find.text('Downloading notes'),
+          show ? findsOneWidget : findsNothing,
+        );
+        expect(find.textContaining('24'), findsNothing);
         if (!show) {
-          expect(find.bySemanticsLabel('Downloading Notes'), findsOneWidget);
+          expect(find.bySemanticsLabel('Downloading notes'), findsOneWidget);
         }
         final download = find.byKey(const ValueKey('download_activity'));
         expect(download, findsOneWidget);
@@ -326,6 +330,7 @@ void main() {
       done: 9,
       total: 20,
       minutesLeft: 1,
+      change: null,
     );
     noteStatus.value = const SyncProgress(SyncPhase.syncing, notes: update);
     recovery.state.value = CloudSessionState.ready;

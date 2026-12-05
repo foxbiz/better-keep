@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:better_keep/models/app_progress.dart';
 import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_revision.dart';
 import 'package:better_keep/services/database.dart';
@@ -19,6 +20,102 @@ void main() {
     );
     return rows.isNotEmpty;
   }
+
+  test(
+    'v14 reopens at v15 preserving notes, labels, reminders and revisions',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'better-keep-v14-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final path = '${directory.path}/fixture.sqlite';
+      var db = await databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 14,
+          onCreate: (db, _) async {
+            final sql = await File('test/fixtures/schema_v11_sync.sql')
+                .readAsString();
+            for (final statement in sql.split(';')) {
+              if (statement.trim().isNotEmpty) await db.execute(statement);
+            }
+            await db.execute('''CREATE TABLE replica_local_versions (
+            kind TEXT NOT NULL, entity_id TEXT NOT NULL, local_id TEXT NOT NULL,
+            revision_id TEXT NOT NULL, modified_at_micros INTEGER NOT NULL,
+            deleted INTEGER NOT NULL, PRIMARY KEY(kind, entity_id))''');
+            await db.insert('note', {
+              'id': 1,
+              'sync_id': 'note-1',
+              'title': 'Preserved title',
+              'content': '[{"insert":"Preserved content\\n"}]',
+              'labels': 'Work',
+              'reminder':
+                  '{"type":"notification","time":"2030-01-01T12:00:00Z"}',
+            });
+            await db.insert('label', {
+              'id': 1,
+              'sync_id': 'label-1',
+              'name': 'Work',
+            });
+            await db.insert(SyncMutationJournal.table, {
+              'kind': 'note',
+              'entity_id': 'note-1',
+              'local_id': '1',
+              'revision_id': 'before-upgrade',
+              'modified_at_micros': 123,
+              'deleted': 0,
+            });
+          },
+        ),
+      );
+      final notes = await db.query('note');
+      final labels = await db.query('label');
+      await db.close();
+      db = await databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(version: 15, onUpgrade: upgradeDatabase),
+      );
+      addTearDown(db.close);
+      expect(await db.getVersion(), 15);
+      expect(await db.query('note'), notes);
+      expect(await db.query('label'), labels);
+      final plans = [
+        await db.rawQuery(
+          '''EXPLAIN QUERY PLAN SELECT revision_id FROM replica_acknowledgements
+          WHERE scope = ? AND kind = ? AND entity_id = ? AND revision_id = ?''',
+          ['s', 'note', 'n', 'r'],
+        ),
+        await db.rawQuery(
+          '''EXPLAIN QUERY PLAN SELECT change FROM replica_local_versions
+          WHERE kind = 'note' AND local_id IN (?, ?)''',
+          ['1', '2'],
+        ),
+      ].map((rows) => rows.map((row) => row['detail']).join(' '));
+      expect(plans, [
+        contains('replica_acknowledgements_revision'),
+        contains('replica_local_versions_local'),
+      ]);
+      expect(
+        (await SyncMutationJournal.current(
+          db,
+          SyncEntityKind.note,
+          'note-1',
+        ))!.revisionId,
+        'before-upgrade',
+      );
+      expect(await SyncMutationJournal.commonNoteChange(db, [1]), isNull);
+      await db.update('note', {'archived': 1}, where: 'id = 1');
+      expect(
+        await SyncMutationJournal.commonNoteChange(db, [1]),
+        NoteChange.archived,
+      );
+      await db.delete('note', where: 'id = 1');
+      expect(
+        await SyncMutationJournal.commonNoteChange(db, [1]),
+        NoteChange.deleted,
+      );
+    },
+  );
 
   test(
     'v11 reopens through the production upgrade and journals later writes',

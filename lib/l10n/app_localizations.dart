@@ -123,32 +123,14 @@ abstract class AppLocalizations {
   /// No description provided for @syncDownloadingNotes.
   ///
   /// In en, this message translates to:
-  /// **'Downloading Notes'**
+  /// **'Downloading notes'**
   String get syncDownloadingNotes;
 
-  /// No description provided for @syncDownloadingNotesOfTotal.
+  /// No description provided for @syncNoteChange.
   ///
   /// In en, this message translates to:
-  /// **'Downloading notes · {done} of {total}'**
-  String syncDownloadingNotesOfTotal(String done, String total);
-
-  /// No description provided for @syncTotalNotes.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =1{1 note} other{{count} notes}}'**
-  String syncTotalNotes(int count);
-
-  /// No description provided for @syncUploadingNotes.
-  ///
-  /// In en, this message translates to:
-  /// **'Uploading notes · {count}'**
-  String syncUploadingNotes(int count);
-
-  /// No description provided for @syncUploadingNotesOfTotal.
-  ///
-  /// In en, this message translates to:
-  /// **'Uploading notes · {done} of {total}'**
-  String syncUploadingNotesOfTotal(String done, String total);
+  /// **'{change, select, created{Adding notes} edited{Updating notes} trashed{Moving notes to trash} restored{Restoring notes} archived{Archiving notes} unarchived{Unarchiving notes} deleted{Deleting notes} other{Saving changes}}'**
+  String syncNoteChange(String change);
 
   /// No description provided for @syncEstimatedMinutes.
   ///

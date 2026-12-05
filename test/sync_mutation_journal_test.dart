@@ -1,3 +1,4 @@
+import 'package:better_keep/models/app_progress.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/label.dart';
 import 'package:better_keep/services/note_sort_service.dart';
@@ -187,4 +188,81 @@ void main() {
       );
     },
   );
+
+  test('records the kind of each local note change', () async {
+    Future<NoteChange?> change() =>
+        SyncMutationJournal.commonNoteChange(db, [1]);
+    await insert();
+    expect(await change(), NoteChange.created);
+    await db.update('note', {'title': 'edited'}, where: 'id = 1');
+    expect(await change(), NoteChange.edited);
+    await db.update('note', {'archived': 1}, where: 'id = 1');
+    expect(await change(), NoteChange.archived);
+    await db.update('note', {'archived': 0}, where: 'id = 1');
+    expect(await change(), NoteChange.unarchived);
+    await db.update('note', {'trashed': 1}, where: 'id = 1');
+    expect(await change(), NoteChange.trashed);
+    await db.update('note', {'trashed': 0}, where: 'id = 1');
+    expect(await change(), NoteChange.restored);
+    await db.delete('note', where: 'id = 1');
+    expect(await change(), NoteChange.deleted);
+  });
+
+  test('a shared change is reported only when every note agrees', () async {
+    await insert();
+    await db.insert('note', {'id': 2, 'sync_id': 'note-2', 'content': 'b'});
+    await db.update('note', {'archived': 1}, where: 'id IN (1, 2)');
+    expect(
+      await SyncMutationJournal.commonNoteChange(db, [1, 2]),
+      NoteChange.archived,
+    );
+    await db.update('note', {'title': 'edited'}, where: 'id = 2');
+    expect(await SyncMutationJournal.commonNoteChange(db, [1, 2]), isNull);
+    expect(await SyncMutationJournal.commonNoteChange(db, [1, 3]), isNull);
+    expect(await SyncMutationJournal.commonNoteChange(db, []), isNull);
+  });
+
+  test('upgrading an older journal adds change tracking in place', () async {
+    await insert();
+    for (final operation in ['insert', 'update', 'delete', 'identity']) {
+      await db.execute('DROP TRIGGER replica_note_$operation');
+    }
+    await db.execute('DROP TABLE ${SyncMutationJournal.table}');
+    await db.execute('''CREATE TABLE ${SyncMutationJournal.table} (
+      kind TEXT NOT NULL, entity_id TEXT NOT NULL, local_id TEXT NOT NULL,
+      revision_id TEXT NOT NULL, modified_at_micros INTEGER NOT NULL,
+      deleted INTEGER NOT NULL, PRIMARY KEY(kind, entity_id))''');
+    await db.insert(SyncMutationJournal.table, {
+      'kind': 'note',
+      'entity_id': 'note-id',
+      'local_id': '1',
+      'revision_id': 'legacy',
+      'modified_at_micros': 1,
+      'deleted': 0,
+    });
+    await SyncMutationJournal.upgradeChangeTracking(db);
+    await SyncMutationJournal.upgradeChangeTracking(db);
+    expect((await current())!.revisionId, 'legacy');
+    expect(await SyncMutationJournal.commonNoteChange(db, [1]), isNull);
+    await db.update('note', {'trashed': 1}, where: 'id = 1');
+    expect(
+      await SyncMutationJournal.commonNoteChange(db, [1]),
+      NoteChange.trashed,
+    );
+  });
+
+  test('upgrading without a journal installs the current schema', () async {
+    await insert();
+    for (final operation in ['insert', 'update', 'delete', 'identity']) {
+      await db.execute('DROP TRIGGER replica_note_$operation');
+    }
+    await db.execute('DROP TABLE ${SyncMutationJournal.table}');
+    await SyncMutationJournal.upgradeChangeTracking(db);
+    expect(await current(), isNotNull);
+    await db.update('note', {'archived': 1}, where: 'id = 1');
+    expect(
+      await SyncMutationJournal.commonNoteChange(db, [1]),
+      NoteChange.archived,
+    );
+  });
 }

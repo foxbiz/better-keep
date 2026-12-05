@@ -20,33 +20,18 @@ class AppLocalizationsId extends AppLocalizations {
   String get syncDownloadingNotes => 'Mengunduh catatan';
 
   @override
-  String syncDownloadingNotesOfTotal(String done, String total) {
-    return 'Mengunduh catatan · $done dari $total';
-  }
-
-  @override
-  String syncTotalNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return '$countString catatan';
-  }
-
-  @override
-  String syncUploadingNotes(int count) {
-    final intl.NumberFormat countNumberFormat = intl.NumberFormat.compact(
-      locale: localeName,
-    );
-    final String countString = countNumberFormat.format(count);
-
-    return 'Mengunggah catatan · $countString';
-  }
-
-  @override
-  String syncUploadingNotesOfTotal(String done, String total) {
-    return 'Mengunggah catatan · $done dari $total';
+  String syncNoteChange(String change) {
+    String _temp0 = intl.Intl.selectLogic(change, {
+      'created': 'Menambahkan catatan',
+      'edited': 'Memperbarui catatan',
+      'trashed': 'Memindahkan catatan ke sampah',
+      'restored': 'Memulihkan catatan',
+      'archived': 'Mengarsipkan catatan',
+      'unarchived': 'Membatalkan arsip catatan',
+      'deleted': 'Menghapus catatan',
+      'other': 'Menyimpan perubahan',
+    });
+    return '$_temp0';
   }
 
   @override

@@ -115,8 +115,7 @@ seconds; the quiet "Sync will retry shortly" state and **Retry now** action expl
 that wait without an active spinner. The waiting pill fades after three seconds;
 the pending state remains available in provider details. A manual retry can bypass
 it. Intent writes are skipped while the same intent is already known durable;
-the SQLite transaction and retirement guards remain. Progress count pairs retain compact formatting unless rounding would show
-equal counts before completion, in which case they use exact localized numbers.
+the SQLite transaction and retirement guards remain.
 Connection details close when their owning session is replaced.
 
 Completion checks both the mutation journal and that connection's unacknowledged
@@ -131,10 +130,14 @@ only the intent; no backend, credential or remote-format changes are required.
 An upload interrupted by an older build has no intent marker: one manual refresh
 starts the resumable operation after upgrading.
 
-Upload progress uses an animated upward transfer arrow, localized compact counts,
-then remaining time and percentage above the progress bar. It omits the duplicate
-total. Existing notes retain the floating pill; empty-library restore stays in the
-content area. Reduced-motion settings stop the activity animation.
+The transfer pill uses an animated up/down transfer arrow and one fixed-width line
+with a localized label and percentage above a 3 dp bar. It shows no note counts
+or remaining time. Uploads name the change shared by every pending note
+("Archiving notes", "Moving notes to trash"); mixed or unrecorded changes say
+"Saving changes". Downloads say "Downloading notes" and count notes rather than
+staged revisions. Existing notes retain the floating pill; empty-library restore
+stays in the content area and keeps the remaining time beside the percentage.
+Reduced-motion settings stop the activity animation.
 
 Validation for this change covers migration/history preservation, per-connection
 intent isolation, failure/retry and Free-plan behavior, large-text layouts, and
@@ -333,6 +336,18 @@ v3 names only. Dropbox/WebDAV/Nextcloud clear the same account library directory
   share the domain transaction. Retrieved immutable objects are hash-verified
   before caching or publication. Only the selected provider supplies an active adapter.
   Library/session composition and app account/key/foreground wiring are implemented.
+- Schema v15 adds the nullable `replica_local_versions.change` (created, edited,
+  trashed, restored, archived, unarchived or deleted), written by reinstalled
+  journal triggers. It is local only and never part of the remote format. v15
+  also indexes journal rows by local ID and acknowledgements by revision, so
+  upload labels and equivalent-revision adoption avoid full-table scans.
+- A device joining a provider that another device already filled can hold the
+  same edits under different revision IDs, because journal bootstrap assigns
+  random IDs per device. An incoming revision with the same timestamp, deletion
+  state and keyed content fingerprint as an unacknowledged local revision is
+  adopted instead of uploaded. Differing content, timestamps and tombstones keep
+  normal ordering and may upload once.
+- Schema v14 adds `replica_upload_intents` to resume interrupted outgoing work.
 - Schema v13 adds `replica_cursors.checked_notes`: non-null counts mean an
   incomplete listing; null means discovery completed. Upgraded cursors default
   to zero conservatively. Page staging and cursor updates are atomic and the

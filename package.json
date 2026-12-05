@@ -1,6 +1,6 @@
 {
 	"name": "better-keep-notes",
-	"version": "1.5.0",
+	"version": "1.5.1",
 	"description": "Better Keep Notes - Build Scripts",
 	"scripts": {
 		"build": "node tool/build_tasks.mjs",

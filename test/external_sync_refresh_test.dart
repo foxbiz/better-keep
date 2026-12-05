@@ -74,6 +74,7 @@ void main() {
       done: 7,
       total: 20,
       minutesLeft: null,
+      change: null,
     );
     expect(
       externalSyncProgress(
@@ -85,6 +86,7 @@ void main() {
             done: 1,
             total: 9,
             minutesLeft: null,
+            change: null,
           ),
           restored.replicaId: update,
         },

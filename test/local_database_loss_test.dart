@@ -57,7 +57,7 @@ void main() {
   );
 
   test(
-    'fresh v14 schema is safe; only confirmed recreation requests logout',
+    'fresh v15 schema is safe; only confirmed recreation requests logout',
     () async {
       final directory = await Directory.systemTemp.createTemp(
         'storage-loss-fixture-',
@@ -76,8 +76,24 @@ void main() {
 
       db = await initDatabase(detectDataLoss: true);
       expect(recovery.pending, false); // First install.
-      expect(await db.getVersion(), 14);
+      expect(await db.getVersion(), 15);
       expect(await db.query('replica_upload_intents'), isEmpty);
+      expect(
+        (await db.rawQuery('PRAGMA table_info(replica_local_versions)'))
+            .map((column) => column['name']),
+        contains('change'),
+      );
+      expect(
+        (await db.query(
+          'sqlite_master',
+          columns: ['name'],
+          where: "type = 'index'",
+        )).map((row) => row['name']),
+        containsAll([
+          'replica_acknowledgements_revision',
+          'replica_local_versions_local',
+        ]),
+      );
       final fixturePath = db.path;
       expect(fixturePath, startsWith(directory.path));
       await db.close();
