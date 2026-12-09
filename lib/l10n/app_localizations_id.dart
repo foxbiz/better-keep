@@ -967,6 +967,10 @@ class AppLocalizationsId extends AppLocalizations {
   String get errorSavingNote => 'Error menyimpan catatan';
 
   @override
+  String get noteEditsSavedAsCopy =>
+      'Catatan ini berubah di perangkat lain, jadi suntingan Anda disimpan sebagai catatan baru.';
+
+  @override
   String get notes => 'Catatan';
 
   @override

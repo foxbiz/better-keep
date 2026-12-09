@@ -19,6 +19,7 @@ import 'package:better_keep/services/external_sync/sync_replica_store.dart';
 import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_attachment_store.dart';
 import 'package:better_keep/services/external_sync/sync_status_store.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:better_keep/state.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -66,6 +67,7 @@ Future<Database> initDatabase({bool detectDataLoss = false}) async {
     version: databaseVersion,
   );
 
+  await SyncMutationJournal.restoreLostNoteIdentities(db);
   AppState.db = db;
   return db;
 }
@@ -118,6 +120,12 @@ Future<void> upgradeReplicaTables(
     await SyncAttachmentStore.createTable(db);
     await SyncStatusStore.createTable(db);
     if (oldVersion >= 12) await SyncMutationJournal.upgradeChangeTracking(db);
+  }
+  if (oldVersion == 15 && newVersion >= 16) {
+    await SyncMutationJournal.upgradeChangeTracking(db);
+  }
+  if (oldVersion >= 12 && oldVersion < 16 && newVersion >= 16) {
+    await NoteSyncBase.seedAcknowledged(db);
   }
 }
 

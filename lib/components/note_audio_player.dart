@@ -12,7 +12,7 @@ class NoteAudioPlayer extends StatefulWidget {
   final bool noteLocked;
   final bool noteSessionUnlocked;
   final PasswordProtectedAudioDecoder? passwordProtectedDecoder;
-  final VoidCallback onDelete;
+  final VoidCallback? onDelete;
   final void Function(NoteRecording)? onUpdate;
   final AudioPlaybackResolve? sourceResolver;
 
@@ -22,7 +22,7 @@ class NoteAudioPlayer extends StatefulWidget {
     this.noteLocked = false,
     this.noteSessionUnlocked = false,
     this.passwordProtectedDecoder,
-    required this.onDelete,
+    this.onDelete,
     this.onUpdate,
     this.sourceResolver,
   });
@@ -352,6 +352,7 @@ class NoteAudioPlayerState extends State<NoteAudioPlayer> {
             children: [
               TextField(
                 controller: titleController,
+                readOnly: widget.onUpdate == null,
                 decoration: InputDecoration(
                   labelText: context.l10n.title,
                   hintText: context.l10n.enterRecordingTitle,
@@ -398,11 +399,11 @@ class NoteAudioPlayerState extends State<NoteAudioPlayer> {
             onPressed: () => Navigator.of(context).pop(),
             child: Text(context.l10n.cancel),
           ),
-          TextButton(
-            onPressed: () {
-              final newTitle = titleController.text.trim();
-              if (widget.onUpdate != null) {
-                widget.onUpdate!(
+          if (widget.onUpdate case final onUpdate?)
+            TextButton(
+              onPressed: () {
+                final newTitle = titleController.text.trim();
+                onUpdate(
                   NoteRecording(
                     src: widget.recording.src,
                     length: widget.recording.length,
@@ -410,11 +411,10 @@ class NoteAudioPlayerState extends State<NoteAudioPlayer> {
                     transcript: widget.recording.transcript,
                   ),
                 );
-              }
-              Navigator.of(context).pop();
-            },
-            child: Text(context.l10n.save),
-          ),
+                Navigator.of(context).pop();
+              },
+              child: Text(context.l10n.save),
+            ),
         ],
       ),
     );
@@ -434,7 +434,7 @@ class NoteAudioPlayerState extends State<NoteAudioPlayer> {
           TextButton(
             onPressed: () {
               Navigator.of(context).pop();
-              widget.onDelete();
+              widget.onDelete?.call();
             },
             style: TextButton.styleFrom(foregroundColor: Colors.red),
             child: Text(context.l10n.delete),
@@ -542,21 +542,22 @@ class NoteAudioPlayerState extends State<NoteAudioPlayer> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      // Delete button
-                      SizedBox(
-                        width: 36,
-                        height: 36,
-                        child: IconButton(
-                          padding: EdgeInsets.zero,
-                          icon: Icon(
-                            Icons.delete_outline,
-                            size: 20,
-                            color: colorScheme.error,
+                      if (widget.onDelete != null) ...[
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 36,
+                          height: 36,
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              Icons.delete_outline,
+                              size: 20,
+                              color: colorScheme.error,
+                            ),
+                            onPressed: _confirmDelete,
                           ),
-                          onPressed: _confirmDelete,
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),

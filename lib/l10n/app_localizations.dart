@@ -1824,6 +1824,12 @@ abstract class AppLocalizations {
   /// **'Error saving note'**
   String get errorSavingNote;
 
+  /// Shown when the open note can no longer be read because another device changed it, such as locking it, and the editor saved the user's edits as a separate new note
+  ///
+  /// In en, this message translates to:
+  /// **'This note changed on another device, so your edits were saved as a new note.'**
+  String get noteEditsSavedAsCopy;
+
   /// Notes label
   ///
   /// In en, this message translates to:

@@ -292,6 +292,7 @@
 	"lockRemoved": "Bloqueio removido",
 	"noteDuplicated": "Nota duplicada",
 	"errorSavingNote": "Erro ao salvar nota",
+	"noteEditsSavedAsCopy": "Esta nota foi alterada em outro dispositivo, então suas edições foram salvas como uma nova nota.",
 	"notes": "Notas",
 	"allNotes": "Todas as notas",
 	"archivedNotes": "Arquivadas",

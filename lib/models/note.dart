@@ -5,6 +5,8 @@ import 'package:better_keep/models/note_table.dart';
 import 'package:better_keep/services/cloud_operation.dart';
 import 'package:better_keep/services/attachment_repair_coordinator.dart';
 import 'package:better_keep/services/sync_track_store.dart';
+import 'package:better_keep/services/note_sync_base.dart';
+import 'package:better_keep/services/note_sync_conflict_resolver.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -119,6 +121,31 @@ class NoteSketchSaveException implements Exception {
 
   @override
   String toString() => cause == null ? message : '$message: $cause';
+}
+
+/// The stored note changed after the editor captured its base revision, so
+/// writing the editor snapshot would discard another device's edit.
+bool _isStoredLocked(Map<String, Object?> row) =>
+    row['locked'] == 1 || row['locked'] == true;
+
+class _LockChangedElsewhere implements Exception {
+  const _LockChangedElsewhere();
+}
+
+class NoteEditorBaseChanged implements Exception {
+  const NoteEditorBaseChanged();
+
+  @override
+  String toString() => 'The stored note changed while it was being edited';
+}
+
+/// Editable title and content as currently persisted for one note.
+class StoredNoteEditorState {
+  const StoredNoteEditorState(this.title, this.content, this.row);
+
+  final String? title;
+  final String content;
+  final Map<String, Object?> row;
 }
 
 enum NoteAttachmentCommitFailure {
@@ -893,6 +920,8 @@ class Note extends BaseModel<Note> {
     required Map<String, dynamic> incoming,
     required Future<bool> Function(Transaction) commitAttachments,
     required SyncVersion incomingVersion,
+    bool resolveConflict = false,
+    void Function()? onMerged,
   }) async {
     _requireCompleteNote();
     if (incomingVersion.kind != SyncEntityKind.note ||
@@ -914,6 +943,7 @@ class Note extends BaseModel<Note> {
     final row = await toJsonAsync();
     row['created_at'] ??= DateTime.now().toIso8601String();
     if (!cloudOperationIsCurrent()) return RemoteNoteCommitResult.staleSession;
+    Note? merged;
     final result = await database.transaction((txn) async {
       requireCloudOperation();
       final notes = await txn.query(model, where: 'id = ?', whereArgs: [id]);
@@ -936,9 +966,13 @@ class Note extends BaseModel<Note> {
         SyncEntityKind.note,
         incomingVersion.entityId,
       );
+      final conflict = resolveConflict
+          ? await NoteSyncBase.detect(txn, incomingVersion, linear: true)
+          : null;
       if (!mapEquals(currentRow, expectedRow) ||
           !mapEquals(currentTrack, expectedSyncRow) ||
-          (currentVersion != null &&
+          (conflict == null &&
+              currentVersion != null &&
               incomingVersion.compareTo(currentVersion) < 0)) {
         return RemoteNoteCommitResult.localChanged;
       }
@@ -975,11 +1009,106 @@ class Note extends BaseModel<Note> {
           whereArgs: [currentTrack['id']],
         );
       }
+      if (conflict != null) {
+        merged = await NoteSyncConflictResolver.resolve(
+          txn,
+          conflict: conflict,
+          incoming: incomingVersion,
+          localRow: currentRow,
+          localId: id!,
+        );
+      }
       // Throwing here rolls back every write if the session changed mid-commit.
       requireCloudOperation();
       return RemoteNoteCommitResult.applied;
     });
+    if (merged case final stored?) {
+      _adoptResolvedFields(stored);
+      onMerged?.call();
+    }
     return result;
+  }
+
+  void _adoptResolvedFields(Note stored) {
+    _locked = stored._locked;
+    title = stored.title;
+    content = stored.content;
+    plainText = stored.plainText;
+    updatedAt = stored.updatedAt;
+    _copyMetadataFrom(stored, attachments: true);
+  }
+
+  /// The sync identity a lock change writes: the stored one, else this
+  /// instance's, else a new one for a note that never had one. Writing the
+  /// row without it would publish the note's deletion.
+  String _identityFor(Map<String, Object?>? storedRow) {
+    final stored = storedRow?['sync_id'];
+    if (stored is String && stored.isNotEmpty) return stored;
+    final current = syncId;
+    if (current != null && current.isNotEmpty) return current;
+    return const Uuid().v4();
+  }
+
+  void _copyMetadataFrom(Note stored, {required bool attachments}) {
+    pinned = stored.pinned;
+    archived = stored.archived;
+    trashed = stored.trashed;
+    readOnly = stored.readOnly;
+    completed = stored.completed;
+    labels = stored.labels;
+    color = stored.color;
+    reminder = stored.reminder;
+    if (attachments) _adoptAttachments(stored.attachments);
+  }
+
+  /// Takes the stored attachment list while keeping this instance's objects
+  /// for attachments it already holds, so pages editing one keep editing the
+  /// listed object, and ids assigned here but not yet stored are kept. A kept
+  /// attachment takes the stored data whenever that differs, into the image,
+  /// sketch or recording object it already holds, which open viewers and
+  /// sketch pages find by identity.
+  void _adoptAttachments(List<NoteAttachment> stored) {
+    String payload(NoteAttachment attachment) =>
+        json.encode(attachment.toJson()..remove('id'));
+    final held = [...attachments];
+    attachments = [
+      for (final incoming in stored)
+        () {
+          final index = held.indexWhere(
+            (attachment) =>
+                (incoming.id != null && attachment.id == incoming.id) ||
+                ((incoming.id == null || attachment.id == null) &&
+                    payload(attachment) == payload(incoming)),
+          );
+          if (index < 0) return incoming;
+          final kept = held.removeAt(index);
+          kept.id ??= incoming.id;
+          if (payload(kept) != payload(incoming)) {
+            final image = kept.image, sketch = kept.sketch;
+            final recording = kept.recording;
+            if (kept.type == incoming.type &&
+                image != null &&
+                incoming.image != null) {
+              image.assignFrom(incoming.image!);
+            } else if (kept.type == incoming.type &&
+                sketch != null &&
+                incoming.sketch != null) {
+              sketch.assignFrom(incoming.sketch!);
+            } else if (kept.type == incoming.type &&
+                recording != null &&
+                incoming.recording != null) {
+              recording.assignFrom(incoming.recording!);
+            } else {
+              kept
+                ..type = incoming.type
+                ..image = incoming.image
+                ..sketch = incoming.sketch
+                ..recording = incoming.recording;
+            }
+          }
+          return kept;
+        }(),
+    ];
   }
 
   /// Recovery must not offer an editable model after silently dropping data.
@@ -1205,6 +1334,11 @@ class Note extends BaseModel<Note> {
         );
       }
       expectedRow = Map<String, Object?>.from(rows.single);
+      if (_isStoredLocked(expectedRow)) {
+        throw const NoteLockException(
+          'The note was locked elsewhere; reload it before locking',
+        );
+      }
     }
 
     late final NoteLockFileOperations operations;
@@ -1251,8 +1385,10 @@ class Note extends BaseModel<Note> {
               : DateTime.tryParse(
                   expectedRow?['created_at']?.toString() ?? '',
                 ));
+      final identity = _identityFor(expectedRow);
       final detached = Note(
         id: noteId,
+        syncId: identity,
         title: title,
         labels: labels,
         content: encryptedContent,
@@ -1298,6 +1434,7 @@ class Note extends BaseModel<Note> {
       // No await belongs in this block: observers must never see a partial
       // in-memory transition.
       id = noteId;
+      syncId = identity;
       if (!_publishAttachments(attachments, workingAttachments)) {
         attachments = workingAttachments;
       }
@@ -1914,6 +2051,11 @@ class Note extends BaseModel<Note> {
         );
       }
       expectedRow = Map<String, Object?>.from(rows.single);
+      if (!_isStoredLocked(expectedRow)) {
+        throw const NoteLockRemovalException(
+          'The lock was removed elsewhere; reload the note',
+        );
+      }
     } on NoteLockRemovalException {
       rethrow;
     } catch (error) {
@@ -1956,8 +2098,10 @@ class Note extends BaseModel<Note> {
       final proposedUpdatedAt = updatedAt != null && !now.isAfter(updatedAt!)
           ? updatedAt!.add(const Duration(microseconds: 1))
           : now;
+      final identity = _identityFor(expectedRow);
       final detached = Note(
         id: noteId,
+        syncId: identity,
         title: title,
         labels: labels,
         content: plaintextContent,
@@ -1994,6 +2138,7 @@ class Note extends BaseModel<Note> {
       );
       databaseCommitted = true;
 
+      syncId = identity;
       if (!_publishAttachments(attachments, workingAttachments)) {
         attachments = workingAttachments;
       }
@@ -2699,11 +2844,18 @@ class Note extends BaseModel<Note> {
   ///
   /// When a lock command is already queued, this operation runs afterward and
   /// uses the cached PIN to serialize the newer edit as protected content.
+  ///
+  /// When [expectedStoredContent] is given, the write happens only while the
+  /// stored content still equals it; otherwise, including when the stored
+  /// note cannot be read in this session, [NoteEditorBaseChanged] is thrown
+  /// and nothing is written, so the caller can merge first. A note deleted
+  /// meanwhile is written again rather than losing the editor's text.
   Future<int> saveEditorSnapshot({
     required String title,
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) => _enqueueMutation(() async {
     if (_locked) {
       if (!_unlocked || _password == null || _password!.isEmpty) {
@@ -2712,11 +2864,154 @@ class Note extends BaseModel<Note> {
         );
       }
     }
+    Map<String, Object?>? expectedRow;
+    if (expectedStoredContent != null && id != null) {
+      final stored = await _readStoredEditorState();
+      if (stored == null) {
+        final present = await AppState.db.query(
+          model,
+          columns: ['id'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (present.isNotEmpty) throw const NoteEditorBaseChanged();
+      } else {
+        if (stored.content != expectedStoredContent) {
+          throw const NoteEditorBaseChanged();
+        }
+        expectedRow = stored.row;
+        _copyMetadataFrom(
+          await Note.fromJsonAsync(Map<String, dynamic>.from(stored.row)),
+          attachments: !_locked,
+        );
+      }
+    }
+    final previousTitle = this.title;
+    final previousContent = this.content;
+    final previousPlainText = this.plainText;
     this.title = title;
     this.content = content;
     this.plainText = plainText;
-    return _saveWithinMutation(trackSync);
+    try {
+      return await _saveWithinMutation(
+        trackSync,
+        ModelChangeOrigin.local,
+        expectedRow,
+        _locked ? const {'attachments'} : const {},
+      );
+    } on NoteEditorBaseChanged {
+      this.title = previousTitle;
+      this.content = previousContent;
+      this.plainText = previousPlainText;
+      rethrow;
+    }
   });
+
+  /// Changes list metadata such as pin, color or labels without writing this
+  /// instance's title, content or attachments, which may predate a revision
+  /// sync stored meanwhile. [change] must set values rather than toggle them:
+  /// it runs now for the UI and again on the stored state when written.
+  Future<int> updateMetadata(void Function(Note note) change) {
+    change(this);
+    return _enqueueMutation(() async {
+      for (var attempt = 0; ; attempt++) {
+        final noteId = id;
+        final rows = noteId == null
+            ? const <Map<String, Object?>>[]
+            : await AppState.db.query(
+                model,
+                where: 'id = ?',
+                whereArgs: [noteId],
+                limit: 1,
+              );
+        if (rows.isEmpty) return _saveWithinMutation();
+        final row = rows.single;
+        final storedLocked = row['locked'] == 1 || row['locked'] == true;
+        if (storedLocked == _locked) {
+          _copyMetadataFrom(
+            await Note.fromJsonAsync(Map<String, dynamic>.from(row)),
+            attachments: !_locked,
+          );
+        }
+        change(this);
+        final readable = await _readStoredEditorState();
+        if (readable != null) {
+          title = readable.title;
+          content = readable.content;
+        }
+        try {
+          return await _saveWithinMutation(true, ModelChangeOrigin.local, row, {
+            if (readable == null) ...['title', 'content', 'plain_text'],
+            if (readable == null || _locked) 'attachments',
+            'locked',
+          });
+        } on NoteEditorBaseChanged {
+          if (attempt >= 4) return -1;
+        }
+      }
+    });
+  }
+
+  /// Copies list metadata persisted by sync into this instance, which writes
+  /// its whole row on every save. Runs in the mutation order so an attachment
+  /// commit in progress cannot be replaced. Lock state and content are kept.
+  Future<void> adoptStoredMetadata() => _enqueueMutation(() async {
+    final noteId = id;
+    if (noteId == null) return;
+    final rows = await AppState.db.query(
+      model,
+      where: 'id = ?',
+      whereArgs: [noteId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+    final stored = await Note.fromJsonAsync(
+      Map<String, dynamic>.from(rows.single),
+    );
+    if (stored.locked != _locked) return;
+    _copyMetadataFrom(stored, attachments: !_locked);
+  });
+
+  /// Reads the persisted editable state without changing this instance or
+  /// waiting for its queued mutations.
+  ///
+  /// Returns null when the row is missing, its lock state differs from this
+  /// instance, or its content cannot be decoded with the current session.
+  Future<StoredNoteEditorState?> readStoredEditorState() =>
+      _readStoredEditorState();
+
+  Future<StoredNoteEditorState?> _readStoredEditorState() async {
+    final noteId = id;
+    if (noteId == null) return null;
+    final rows = await AppState.db.query(
+      model,
+      where: 'id = ?',
+      whereArgs: [noteId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    final storedLocked = row['locked'] == 1 || row['locked'] == true;
+    if (storedLocked != _locked) return null;
+    try {
+      final raw = row['content'] as String? ?? '';
+      var plain = await LocalDataEncryption.instance.decryptString(raw);
+      if (LocalDataEncryption.isEncrypted(raw) &&
+          (plain.isEmpty || plain == raw)) {
+        return null;
+      }
+      if (_locked) {
+        final password = _password;
+        if (!_unlocked || password == null || password.isEmpty) return null;
+        plain = await _decryptPinContent(plain, password);
+      }
+      return StoredNoteEditorState(row['title'] as String?, plain, row);
+    } catch (error) {
+      AppLogger.log('Stored note $noteId content could not be read: $error');
+      return null;
+    }
+  }
 
   /// Decrypts one password-protected attachment for the authenticated process
   /// session without changing the canonical attachment file.
@@ -3012,6 +3307,8 @@ class Note extends BaseModel<Note> {
   Future<int> _saveWithinMutation([
     bool trackSync = true,
     ModelChangeOrigin origin = ModelChangeOrigin.local,
+    Map<String, Object?>? expectedRow,
+    Set<String> storedFields = const {},
   ]) async {
     final existingRows = id == null
         ? const <Map<String, Object?>>[]
@@ -3052,6 +3349,11 @@ class Note extends BaseModel<Note> {
     late final Map<String, dynamic> jsonObj;
     try {
       jsonObj = await toJsonAsync();
+      if (expectedRow != null) {
+        for (final field in storedFields) {
+          jsonObj[field] = expectedRow[field];
+        }
+      }
     } catch (error, stackTrace) {
       if (!cloudOperationIsCurrent()) rethrow;
       updatedAt = previousUpdatedAt;
@@ -3069,6 +3371,30 @@ class Note extends BaseModel<Note> {
               trackSync && await _sameStoredNote(existingRows.single, jsonObj);
           final written = await _persistLocalChange(
             (transaction) async {
+              if (expectedRow != null) {
+                final rows = await transaction.query(
+                  model,
+                  where: 'id = ?',
+                  whereArgs: [id],
+                );
+                if (rows.isEmpty || !mapEquals(rows.single, expectedRow)) {
+                  throw const NoteEditorBaseChanged();
+                }
+              } else if (trackSync) {
+                // A lock added or removed elsewhere must not be undone by an
+                // instance that has not seen it, such as an open editor.
+                final rows = await transaction.query(
+                  model,
+                  columns: ['locked'],
+                  where: 'id = ?',
+                  whereArgs: [id],
+                );
+                final stored = rows.firstOrNull?['locked'];
+                if (rows.isNotEmpty &&
+                    (stored == 1 || stored == true) != _locked) {
+                  throw const _LockChangedElsewhere();
+                }
+              }
               if (unchanged) {
                 final rows = await transaction.query(
                   model,
@@ -3097,6 +3423,14 @@ class Note extends BaseModel<Note> {
             _notifyPersistedChange('updated', trackSync, origin);
           }
           return id!;
+        } on NoteEditorBaseChanged {
+          updatedAt = previousUpdatedAt;
+          rethrow;
+        } on _LockChangedElsewhere {
+          updatedAt = previousUpdatedAt;
+          AppLogger.log('Note $id kept unsaved: its lock changed elsewhere');
+          snackbar(currentAppLocalizations().failedSaveNote, Colors.red);
+          return -1;
         } catch (e) {
           if (!cloudOperationIsCurrent()) rethrow;
           updatedAt = previousUpdatedAt;

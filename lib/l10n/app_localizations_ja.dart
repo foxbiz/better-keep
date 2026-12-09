@@ -923,6 +923,10 @@ class AppLocalizationsJa extends AppLocalizations {
   String get errorSavingNote => 'ノートの保存エラー';
 
   @override
+  String get noteEditsSavedAsCopy =>
+      'このノートは別のデバイスで変更されたため、編集内容は新しいノートとして保存されました。';
+
+  @override
   String get notes => 'ノート';
 
   @override

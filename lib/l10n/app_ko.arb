@@ -291,6 +291,7 @@
 	"lockRemoved": "잠금이 해제되었습니다",
 	"noteDuplicated": "노트가 복제되었습니다",
 	"errorSavingNote": "노트 저장 오류",
+	"noteEditsSavedAsCopy": "이 노트가 다른 기기에서 변경되어 편집한 내용을 새 노트로 저장했습니다.",
 	"notes": "노트",
 	"allNotes": "모든 노트",
 	"archivedNotes": "보관됨",

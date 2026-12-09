@@ -198,6 +198,25 @@ class SketchData {
     }
   }
 
+  /// Takes every field of [other], keeping this object for those holding it,
+  /// such as an open sketch page.
+  void assignFrom(SketchData other) {
+    strokes = other.strokes;
+    aspectRatio = other.aspectRatio;
+    backgroundColor = other.backgroundColor;
+    previewImage = other.previewImage;
+    backgroundImage = other.backgroundImage;
+    pagePattern = other.pagePattern;
+    blurredThumbnail = other.blurredThumbnail;
+    encryptedStrokes = other.encryptedStrokes;
+    encryptedMetadata = other.encryptedMetadata;
+    strokesFilePath = other.strokesFilePath;
+    strokesContentHash = other.strokesContentHash;
+    legacyMigrationState = other.legacyMigrationState;
+    legacyMigrationError = other.legacyMigrationError;
+    _strokesHydrated = other._strokesHydrated;
+  }
+
   /// Returns true if this sketch has encrypted strokes (locked note)
   bool get hasEncryptedStrokes =>
       encryptedStrokes != null && encryptedStrokes!.isNotEmpty;

@@ -292,6 +292,7 @@
 	"lockRemoved": "锁定已移除",
 	"noteDuplicated": "笔记已复制",
 	"errorSavingNote": "保存笔记错误",
+	"noteEditsSavedAsCopy": "此笔记已在其他设备上更改，因此你的编辑已另存为新笔记。",
 	"notes": "笔记",
 	"allNotes": "所有笔记",
 	"archivedNotes": "已归档",

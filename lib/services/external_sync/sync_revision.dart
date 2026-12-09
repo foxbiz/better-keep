@@ -16,6 +16,7 @@ class SyncRevision extends SyncVersion {
     required super.deleted,
     required this.payloadObjectId,
     this.contentFingerprint,
+    this.parentRevisionId,
     Iterable<String> legacyContentFingerprints = const [],
     Iterable<String> blobIds = const [],
   }) : legacyContentFingerprints = List.unmodifiable(
@@ -29,6 +30,13 @@ class SyncRevision extends SyncVersion {
     }
     if (this.blobIds.length > SyncLimits.attachmentCount) {
       throw const FormatException('Too many sync attachments');
+    }
+    if (parentRevisionId case final parent?
+        when parent.isEmpty ||
+            parent.length > 256 ||
+            parent == revisionId ||
+            RegExp(r'[\x00-\x1f]').hasMatch(parent)) {
+      throw const FormatException('Invalid parent revision');
     }
     for (final id in [
       ...this.blobIds,
@@ -62,6 +70,23 @@ class SyncRevision extends SyncVersion {
   final List<String> legacyContentFingerprints;
   final List<String> blobIds;
 
+  /// The revision this edit was made from, when the writer recorded it.
+  /// Older writers omit it; it never participates in ordering or identity.
+  final String? parentRevisionId;
+
+  SyncRevision withParent(String? parent) => SyncRevision(
+    kind: kind,
+    entityId: entityId,
+    revisionId: revisionId,
+    modifiedAtMicros: modifiedAtMicros,
+    deleted: deleted,
+    payloadObjectId: payloadObjectId,
+    contentFingerprint: contentFingerprint,
+    parentRevisionId: parent,
+    legacyContentFingerprints: legacyContentFingerprints,
+    blobIds: blobIds,
+  );
+
   /// Independently encrypted representations can share a logical revision only
   /// when their keyed content fingerprints match, including authenticated aliases
   /// for the old native/web number encodings. Unfingerprinted records stay strict.
@@ -71,7 +96,7 @@ class SyncRevision extends SyncVersion {
       compareTo(other) == 0 &&
       (contentFingerprint != null && other.contentFingerprint != null
           ? sameFingerprint(other)
-          : encode() == other.encode());
+          : withParent(null).encode() == other.withParent(null).encode());
 
   /// Keyed plaintext equality, independent of revision identity.
   bool sameFingerprint(SyncRevision other) =>
@@ -94,6 +119,7 @@ class SyncRevision extends SyncVersion {
     if (contentFingerprint != null) 'contentFingerprint': contentFingerprint,
     if (legacyContentFingerprints.isNotEmpty)
       'legacyContentFingerprints': legacyContentFingerprints,
+    if (parentRevisionId != null) 'parentRevisionId': parentRevisionId,
   };
 
   String encode() => jsonEncode(toJson());
@@ -110,6 +136,8 @@ class SyncRevision extends SyncVersion {
             json['payloadObjectId'] is! String) ||
         (json['contentFingerprint'] != null &&
             json['contentFingerprint'] is! String) ||
+        (json['parentRevisionId'] != null &&
+            json['parentRevisionId'] is! String) ||
         (json['legacyContentFingerprints'] != null &&
             (json['legacyContentFingerprints'] is! List ||
                 (json['legacyContentFingerprints'] as List).length > 2 ||
@@ -135,6 +163,7 @@ class SyncRevision extends SyncVersion {
       deleted: json['deleted'] as bool,
       payloadObjectId: json['payloadObjectId'] as String?,
       contentFingerprint: json['contentFingerprint'] as String?,
+      parentRevisionId: json['parentRevisionId'] as String?,
       legacyContentFingerprints:
           (json['legacyContentFingerprints'] as List?)?.cast<String>() ??
           const [],

@@ -594,11 +594,33 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
     }
     final save = _saveTail.then((_) async {
       try {
-        final saved = await widget.note.saveEditorSnapshot(
-          title: snapshot.title,
-          content: snapshot.content,
-          plainText: snapshot.plainText,
-        );
+        final int saved;
+        try {
+          saved = await widget.note.saveEditorSnapshot(
+            title: snapshot.title,
+            content: snapshot.content,
+            plainText: snapshot.plainText,
+            expectedStoredContent: widget.note.id == null
+                ? null
+                : _lastPersistedContent ?? '',
+          );
+        } on NoteEditorBaseChanged {
+          final stored = await widget.note.readStoredEditorState();
+          if (mounted) {
+            setState(() {
+              _externalNote = stored == null
+                  ? null
+                  : Note(
+                      id: widget.note.id,
+                      syncId: widget.note.syncId,
+                      title: stored.title,
+                      content: stored.content,
+                    );
+              _externalConflict = true;
+            });
+          }
+          return;
+        }
         if (saved < 0) throw StateError('Checklist save returned $saved');
         _bodyDelta = snapshot.bodyDelta;
         _history.rebaseSources(snapshot.collection);

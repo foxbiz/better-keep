@@ -796,6 +796,7 @@
 	"lockRemoved": "ロックを解除しました",
 	"noteDuplicated": "ノートを複製しました",
 	"errorSavingNote": "ノートの保存エラー",
+	"noteEditsSavedAsCopy": "このノートは別のデバイスで変更されたため、編集内容は新しいノートとして保存されました。",
 	"notes": "ノート",
 	"allNotes": "すべてのノート",
 	"archivedNotes": "アーカイブ",

@@ -86,16 +86,14 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
 
   set _selectedNotesPinned(bool val) {
     for (final note in AppState.selectedNotes) {
-      note.pinned = val;
-      note.save();
+      note.updateMetadata((note) => note.pinned = val);
     }
     AppState.selectedNotes = [];
   }
 
   set _selectedNotesArchived(bool val) {
     for (final note in AppState.selectedNotes) {
-      note.archived = val;
-      note.save();
+      note.updateMetadata((note) => note.archived = val);
     }
     AppState.selectedNotes = [];
   }

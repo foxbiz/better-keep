@@ -912,6 +912,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errorSavingNote => '保存笔记错误';
 
   @override
+  String get noteEditsSavedAsCopy => '此笔记已在其他设备上更改，因此你的编辑已另存为新笔记。';
+
+  @override
   String get notes => '笔记';
 
   @override

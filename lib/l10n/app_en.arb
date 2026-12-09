@@ -668,6 +668,8 @@
 	"@noteDuplicated": { "description": "Note duplicated message" },
 
 	"errorSavingNote": "Error saving note",
+	"noteEditsSavedAsCopy": "This note changed on another device, so your edits were saved as a new note.",
+	"@noteEditsSavedAsCopy": { "description": "Shown when the open note can no longer be read because another device changed it, such as locking it, and the editor saved the user's edits as a separate new note" },
 	"@errorSavingNote": { "description": "Error saving note message" },
 
 	"notes": "Notes",

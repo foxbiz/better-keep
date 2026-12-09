@@ -19,6 +19,16 @@ class NoteImage {
     this.blurredThumbnail,
   });
 
+  /// Takes every field of [other], keeping this object for those holding it.
+  void assignFrom(NoteImage other) {
+    size = other.size;
+    index = other.index;
+    src = other.src;
+    aspectRatio = other.aspectRatio;
+    lastModified = other.lastModified;
+    blurredThumbnail = other.blurredThumbnail;
+  }
+
   factory NoteImage.fromJson(Map<String, dynamic> json) {
     return NoteImage(
       src: json['src'] as String,

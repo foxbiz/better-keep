@@ -6,6 +6,7 @@ import 'package:sqflite/sqflite.dart';
 import '../../models/app_progress.dart';
 import '../async_keyed_serializer.dart';
 import '../bounded_async.dart';
+import '../note_sync_base.dart';
 import '../note_sync_batch.dart';
 import 'sync_cancellation.dart';
 import 'sync_limits.dart';
@@ -38,7 +39,12 @@ abstract interface class SmallSyncReplicaContent {
 /// Content implementations may prepare files/decryption outside the SQLite
 /// transaction. The returned action must still check the local change journal.
 abstract interface class PreparingSyncReplicaContent {
-  Future<PreparedSyncApplication> prepare(SyncRevision revision);
+  /// With [conflict], the revision is applied even though a newer local edit
+  /// exists, and the local edit is merged into it as a new edit.
+  Future<PreparedSyncApplication> prepare(
+    SyncRevision revision, {
+    NoteSyncConflict? conflict,
+  });
   Future<void> captureLocalChanges();
   Future<SyncVersion?> localVersion(SyncEntityKind kind, String entityId);
 }
@@ -241,6 +247,9 @@ class SyncReplicaEngine {
     // This also resolves local edits materialized during the download.
     await _applyInbox(adapter);
     if (downloadOnly) return;
+    // Concurrent edits merged above are new local edits to publish now.
+    await preparing?.captureLocalChanges();
+    _guard();
     final count = await store.pendingNoteCount(adapter.connectionId);
     final change = await store.pendingNoteChange(adapter.connectionId);
     _guard();
@@ -334,6 +343,11 @@ class SyncReplicaEngine {
         await store.database.transaction((txn) async {
           _guard();
           await store.acknowledge(txn, adapter.connectionId, revision);
+          await NoteSyncBase.published(
+            txn,
+            revision,
+            parentRevisionId: revision.parentRevisionId,
+          );
           await store.queueSignal(
             txn,
             adapter.connectionId,
@@ -409,6 +423,11 @@ class SyncReplicaEngine {
       for (final revision in current) {
         _guard();
         await store.acknowledge(txn, adapter.connectionId, revision);
+        await NoteSyncBase.published(
+          txn,
+          revision,
+          parentRevisionId: revision.parentRevisionId,
+        );
       }
       await store.queueSignal(
         txn,
@@ -513,28 +532,43 @@ class SyncReplicaEngine {
           before = revision;
           local = revision;
         }
-        if (local != null &&
+        final conflict = preparing == null
+            ? null
+            : await NoteSyncBase.detect(
+                store.database,
+                revision,
+                incomingParent: revision.parentRevisionId,
+                descendsFrom: (id, ancestor) =>
+                    _descendsFrom(adapter, revision, id, ancestor),
+              );
+        _guard();
+        if (conflict == null &&
+            local != null &&
             local.compareTo(revision) > 0 &&
             (before == null || local.compareTo(before) > 0)) {
           // The newer edit is not encrypted yet. Do not download obsolete media
           // (which may no longer exist) or allow it to block the winning upload.
           continue;
         }
-        if (before == null || revision.compareTo(before) > 0) {
+        final newer =
+            conflict != null ||
+            before == null ||
+            revision.compareTo(before) > 0;
+        if (newer) {
           for (final id in [...revision.blobIds, ?revision.payloadObjectId]) {
             await _object(id, adapter);
           }
         }
-        final application =
-            (before == null || revision.compareTo(before) > 0) &&
-                preparing != null
-            ? await preparing.prepare(revision)
+        final application = newer && preparing != null
+            ? await preparing.prepare(revision, conflict: conflict)
             : null;
         var applied = false;
         try {
           await store.database.transaction((txn) async {
             _guard();
-            if (await store.accept(txn, revision)) {
+            if (conflict != null
+                ? await store.acceptConflicting(txn, revision)
+                : await store.accept(txn, revision)) {
               if (application != null) {
                 await application.apply(txn);
               } else {
@@ -568,6 +602,28 @@ class SyncReplicaEngine {
       );
     }
     settle();
+  }
+
+  /// Whether [revisionId] reaches [ancestorId] through revisions of the same
+  /// entity that are staged but not applied yet.
+  Future<bool> _descendsFrom(
+    SyncProviderAdapter adapter,
+    SyncRevision incoming,
+    String revisionId,
+    String ancestorId,
+  ) async {
+    String? next = revisionId;
+    for (var steps = 0; next != null && steps < 64; steps++) {
+      if (next == ancestorId) return true;
+      final staged = await store.incomingRevision(
+        adapter.connectionId,
+        incoming.kind,
+        incoming.entityId,
+        next,
+      );
+      next = staged?.parentRevisionId;
+    }
+    return false;
   }
 
   /// Devices can hold the same edit under different revision IDs, such as notes

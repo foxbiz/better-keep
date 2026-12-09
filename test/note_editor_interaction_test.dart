@@ -398,9 +398,15 @@ void main() {
             tester.widget<QuillEditor>(cell).controller.document.toPlainText(),
             '\n',
           );
-          root.controller.undo();
-          await tester.pump();
-          await tester.pump();
+          for (
+            var undo = 0;
+            undo < 2 && owner.controller.document.toPlainText() != original;
+            undo++
+          ) {
+            expect(root.controller.document.history.hasUndo, isTrue);
+            root.controller.undo();
+            await tester.pump();
+          }
           expect(owner.controller.document.toPlainText(), original);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -418,7 +424,7 @@ void main() {
       tester.view.padding = const FakeViewPadding(bottom: 96);
       tester.view.viewPadding = const FakeViewPadding(bottom: 96);
       addTearDown(tester.view.reset);
-      final table = NoteTableData(rows: 1, columns: 6);
+      final table = NoteTableData(rows: 1, columns: 12);
       await _pumpNoteEditor(
         tester,
         platform: TargetPlatform.android,
@@ -506,7 +512,7 @@ void main() {
       final data = NoteTableData(
         rows: 8,
         columns: 4,
-        columnWidths: {for (var c = 0; c < 4; c++) c: 160},
+        columnWidths: {for (var c = 0; c < 4; c++) c: 260},
       );
       await _pumpNoteEditor(
         tester,

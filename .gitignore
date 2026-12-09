@@ -70,3 +70,5 @@ web/firebase-config.json
 firepit-log.txt
 
 /ios/build/
+# Widget Preview related
+.widget_preview/

@@ -125,6 +125,13 @@ class NoteTableView extends StatefulWidget {
 class _NoteTableViewState extends State<NoteTableView> {
   static const _edge = 32.0;
   static const _controlExtent = 44.0;
+  // Top-level tables keep the layout of a regular note column on narrow
+  // screens and are scaled down to fit, so text wraps as on larger devices.
+  // Tables too wide to stay legible keep their size and scroll instead.
+  static const _referenceWidth = 640.0;
+  static const _minimumScale = 0.5;
+  double _scale = 1;
+  double? _resizeScale;
   static const _dragDevices = {
     PointerDeviceKind.touch,
     PointerDeviceKind.mouse,
@@ -339,6 +346,7 @@ class _NoteTableViewState extends State<NoteTableView> {
   }) {
     void start(DragStartDetails details) {
       _resizeBase = _table;
+      _resizeScale = _scale;
       _resizeOrigin = row
           ? details.globalPosition.dy
           : details.globalPosition.dx;
@@ -351,7 +359,7 @@ class _NoteTableViewState extends State<NoteTableView> {
       final position = row
           ? details.globalPosition.dy
           : details.globalPosition.dx;
-      final next = (_resizeSize + position - _resizeOrigin).clamp(
+      final next = (_resizeSize + (position - _resizeOrigin) / _scale).clamp(
         row ? NoteTableData.minRowHeight : NoteTableData.minColumnWidth,
         4096.0,
       );
@@ -410,6 +418,7 @@ class _NoteTableViewState extends State<NoteTableView> {
   void _finishResize() {
     final value = _resizing;
     _resizeBase = null;
+    _resizeScale = null;
     if (value == null) return;
     setState(() => _resizing = null);
     _commit(value);
@@ -424,6 +433,8 @@ class _NoteTableViewState extends State<NoteTableView> {
         ? _activeCell!.split(':').map(int.parse).toList()
         : null;
     _scheduleViewportUpdate();
+    final nested =
+        context.findAncestorStateOfType<_NoteTableViewState>() != null;
     return LayoutBuilder(
       builder: (context, constraints) {
         final preview = widget.previewMaxHeight != null;
@@ -449,20 +460,45 @@ class _NoteTableViewState extends State<NoteTableView> {
         final available = constraints.maxWidth.isFinite
             ? constraints.maxWidth
             : 320.0;
-        final defaultWidth = math.max(
-          NoteTableData.minColumnWidth,
-          (available - origin - 2 - controlGutter) / _table.columns,
+        final scalable = !preview && !nested;
+        List<double> columnsFor(double layoutWidth) {
+          final defaultWidth = math.max(
+            NoteTableData.minColumnWidth,
+            (layoutWidth - origin - 2 - controlGutter) / _table.columns,
+          );
+          return List.generate(
+            _table.columns,
+            (i) => _table.columnWidths[i] ?? defaultWidth,
+          );
+        }
+
+        var widths = columnsFor(
+          scalable ? math.max(available, _referenceWidth) : available,
         );
-        final widths = List.generate(
-          _table.columns,
-          (i) => _table.columnWidths[i] ?? defaultWidth,
-        );
+        var contentWidth =
+            origin + widths.fold(0.0, (a, b) => a + b) + controlGutter;
+        var fit = available / contentWidth;
+        // A table too wide to scale down keeps its own size and scrolls, so
+        // its default columns are sized for the editor rather than the
+        // reference width.
+        if (scalable && fit < _minimumScale && (_resizeScale ?? 1) == 1) {
+          widths = columnsFor(available);
+          contentWidth =
+              origin + widths.fold(0.0, (a, b) => a + b) + controlGutter;
+          fit = available / contentWidth;
+        }
         final xs = <double>[origin];
         for (final width in widths) {
           xs.add(xs.last + width);
         }
-        final contentWidth = xs.last + controlGutter;
-        final horizontalOverflow = contentWidth > available;
+        // A resize keeps the scale it started with so the grip stays under
+        // the pointer; the table is fitted again once the drag ends.
+        final scale =
+            _resizeScale ??
+            (scalable && fit < 1 && fit >= _minimumScale ? fit : 1.0);
+        _scale = scale;
+        final viewportWidth = available / scale;
+        final horizontalOverflow = contentWidth > viewportWidth + 0.5;
         final horizontalGutter = !preview && horizontalOverflow ? 16.0 : 0.0;
         Widget grid = DecoratedBox(
           decoration: BoxDecoration(
@@ -474,7 +510,7 @@ class _NoteTableViewState extends State<NoteTableView> {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(showHeaders ? 9 : 0),
             child: SizedBox(
-              width: available,
+              width: viewportWidth,
               height: viewportHeight + border + controlGutter,
               child: SingleChildScrollView(
                 key: ValueKey('table_horizontal_${_table.id}'),
@@ -489,14 +525,17 @@ class _NoteTableViewState extends State<NoteTableView> {
                       final left = _horizontal.hasClients
                           ? _horizontal.offset
                           : 0.0;
-                      final top = preview ? 0.0 : _visibleTop;
+                      final top = preview ? 0.0 : _visibleTop / scale;
                       final bottom = preview
                           ? viewportHeight
                           : (_visibleBottom ??
-                                MediaQuery.sizeOf(context).height);
+                                    MediaQuery.sizeOf(context).height) /
+                                scale;
                       final columns = [
                         for (var c = 0; c < widths.length; c++)
-                          if (xs[c + 1] >= left && xs[c] <= left + available) c,
+                          if (xs[c + 1] >= left &&
+                              xs[c] <= left + viewportWidth)
+                            c,
                       ];
                       final rows = [
                         for (var r = 0; r < heights.length; r++)
@@ -643,6 +682,15 @@ class _NoteTableViewState extends State<NoteTableView> {
               padding: EdgeInsets.only(bottom: horizontalGutter),
               child: grid,
             ),
+          );
+        }
+        if (scalable) {
+          // Always wrapped, so a scale change during a resize keeps state.
+          grid = FittedBox(
+            key: ValueKey('table_scale_${_table.id}'),
+            fit: BoxFit.scaleDown,
+            alignment: AlignmentDirectional.topStart,
+            child: SizedBox(width: viewportWidth, child: grid),
           );
         }
         return ScrollConfiguration(

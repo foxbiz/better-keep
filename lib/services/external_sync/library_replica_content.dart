@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/services/async_keyed_serializer.dart';
+import 'package:better_keep/services/note_sync_base.dart';
+import 'package:better_keep/services/note_sync_conflict_resolver.dart';
 import 'package:better_keep/services/sync_track_store.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -36,11 +38,16 @@ class SyncAppliedChange {
     required this.localId,
     required this.event,
     Map<String, Object?>? row,
+    this.merged,
   }) : row = row == null ? null : Map.unmodifiable(row);
   final SyncRevision revision;
   final String localId;
   final String event;
   final Map<String, Object?>? row;
+
+  /// The new local edit that merged a concurrent local edit into [revision],
+  /// which is then the local note's current revision instead of [revision].
+  final SyncVersion? merged;
 }
 
 /// Connects provider-independent revisions to the existing local library.
@@ -256,7 +263,13 @@ class LibraryReplicaContent
               version.entityId,
             );
             if (current?.revisionId != version.revisionId) return null;
-            if (version.deleted) return (<String, Object?>{}, <String>[]);
+            final parent = version.kind == SyncEntityKind.note
+                ? await NoteSyncBase.parentFor(txn, version)
+                : null;
+            if (version.deleted) {
+              await NoteSyncBase.captured(txn, version, null);
+              return (<String, Object?>{}, <String>[], parent);
+            }
             final table = _table(version.kind);
             final identity = version.kind == SyncEntityKind.order
                 ? 'context_key'
@@ -269,6 +282,7 @@ class LibraryReplicaContent
             if (rows.isEmpty) {
               throw StateError('Local entity disappeared without a tombstone');
             }
+            await NoteSyncBase.captured(txn, version, rows.single);
             final positions = version.kind == SyncEntityKind.order
                 ? await txn.query(
                     'note_sort_position',
@@ -280,14 +294,15 @@ class LibraryReplicaContent
             return (
               rows.single,
               positions.map((row) => row['note_sync_id'] as String).toList(),
+              parent,
             );
           });
           if (snapshot == null) continue;
-          final revision = await codec.encode(
+          final revision = (await codec.encode(
             version,
             snapshot.$1,
             orderedIds: snapshot.$2,
-          );
+          )).withParent(snapshot.$3);
           _guard();
           final captured = await store.database.transaction((txn) async {
             _guard();
@@ -346,7 +361,10 @@ class LibraryReplicaContent
   });
 
   @override
-  Future<PreparedSyncApplication> prepare(SyncRevision revision) async {
+  Future<PreparedSyncApplication> prepare(
+    SyncRevision revision, {
+    NoteSyncConflict? conflict,
+  }) async {
     _guard();
     final prepared = await codec.decode(revision);
     _guard();
@@ -359,7 +377,11 @@ class LibraryReplicaContent
           revision.kind,
           revision.entityId,
         );
-        if (local != null && local.compareTo(revision) > 0) {
+        final resolving = conflict != null && await conflict.isCurrent(txn);
+        if (conflict != null && !resolving) {
+          throw const SyncLocalMutationPending();
+        }
+        if (!resolving && local != null && local.compareTo(revision) > 0) {
           throw const SyncLocalMutationPending();
         }
         final table = _table(revision.kind);
@@ -376,8 +398,10 @@ class LibraryReplicaContent
             : existing.isNotEmpty
             ? existing.single['id'].toString()
             : await _allocateId(txn, table, local);
+        final keepLocal = resolving && revision.deleted && existing.isNotEmpty;
         await SyncMutationJournal.withoutCapture(txn, () async {
-          if (revision.deleted) {
+          if (keepLocal) {
+          } else if (revision.deleted) {
             if (revision.kind == SyncEntityKind.order) {
               await txn.delete(
                 'note_sort_position',
@@ -440,26 +464,61 @@ class LibraryReplicaContent
             }
           }
           await SyncMutationJournal.received(txn, revision, localId);
-          if (revision.kind != SyncEntityKind.order) {
+          if (revision.kind != SyncEntityKind.order && !keepLocal) {
             await _queueFirebase(txn, revision, int.parse(localId));
           }
         });
+        final resolved = !resolving
+            ? null
+            : keepLocal
+            ? await NoteSyncConflictResolver.keepLocal(
+                txn,
+                localRow: existing.single,
+                localId: int.parse(localId),
+                after: conflict.local,
+              )
+            : await NoteSyncConflictResolver.resolve(
+                txn,
+                conflict: conflict,
+                incoming: revision,
+                localRow: existing.firstOrNull,
+                localId: int.parse(localId),
+              );
+        final stored = resolved == null
+            ? null
+            : (await txn.query(
+                table,
+                where: 'id = ?',
+                whereArgs: [int.parse(localId)],
+              )).single;
+        final merged = resolved == null
+            ? null
+            : await SyncMutationJournal.current(
+                txn,
+                revision.kind,
+                revision.entityId,
+              );
         _guard();
         committed = SyncAppliedChange(
           revision: revision,
+          merged: merged,
           localId: localId,
-          event: revision.deleted
+          event: stored != null
+              ? 'updated'
+              : revision.deleted
               ? 'deleted'
               : existing.isEmpty
               ? 'created'
               : 'updated',
-          row: revision.deleted
-              ? existing.firstOrNull
-              : {
-                  ...prepared,
-                  if (revision.kind != SyncEntityKind.order)
-                    'id': int.parse(localId),
-                },
+          row:
+              stored ??
+              (revision.deleted
+                  ? existing.firstOrNull
+                  : {
+                      ...prepared,
+                      if (revision.kind != SyncEntityKind.order)
+                        'id': int.parse(localId),
+                    }),
         );
       },
       didCommit: () async {

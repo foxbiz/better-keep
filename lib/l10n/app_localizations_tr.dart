@@ -959,6 +959,10 @@ class AppLocalizationsTr extends AppLocalizations {
   String get errorSavingNote => 'Not kaydedilirken hata oluştu';
 
   @override
+  String get noteEditsSavedAsCopy =>
+      'Bu not başka bir cihazda değiştirildi, bu yüzden düzenlemeleriniz yeni bir not olarak kaydedildi.';
+
+  @override
   String get notes => 'Notlar';
 
   @override

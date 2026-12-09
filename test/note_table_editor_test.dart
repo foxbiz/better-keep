@@ -335,6 +335,10 @@ void main() {
       (root.document.toDelta().first.data as Map)[NoteTableData.type],
     );
     expect(data.columnWidths[0], closeTo(originalWidth + 70, 0.1));
+    // The widened table now fits the editor by scaling; drags follow the
+    // pointer, so a screen distance is divided by that scale.
+    final rowScale =
+        tester.getRect(firstCell).width / tester.getSize(firstCell).width;
     final rowDrag = await tester.startGesture(
       tester.getCenter(find.byKey(const ValueKey('table_resize_row_0'))),
     );
@@ -347,7 +351,7 @@ void main() {
     data = NoteTableData.fromJson(
       (root.document.toDelta().first.data as Map)[NoteTableData.type],
     );
-    expect(data.rowHeights[0], closeTo(112, 0.1));
+    expect(data.rowHeights[0], closeTo(72 + 40 / rowScale, 0.1));
     await tester.tap(find.byKey(const ValueKey('table_column_0')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete table'));
@@ -913,7 +917,7 @@ void main() {
       expect(cells.evaluate().length, lessThan(80));
       expect(
         tester.getSize(find.byType(NoteTableView)).width,
-        lessThanOrEqualTo(360),
+        lessThanOrEqualTo(640),
       );
       for (final element in cells.evaluate()) {
         expect((element.widget as QuillEditor).controller.readOnly, true);
@@ -970,6 +974,104 @@ void main() {
       await tester.pump(const Duration(milliseconds: 600));
     },
   );
+
+  testWidgets(
+    'narrow screens scale a table down instead of reflowing its text',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final table = NoteTableData(
+        rows: 1,
+        columns: 2,
+        cells: {
+          '0:0': [
+            {'insert': 'A sentence long enough to wrap in a narrow cell\n'},
+          ],
+        },
+      );
+      Future<(Rect, Size)> layout(double width) async {
+        final root = _controller(table)..readOnly = true;
+        final editing = NoteEmbedEditing();
+        final focus = FocusNode();
+        addTearDown(() {
+          root.dispose();
+          editing.dispose();
+          focus.dispose();
+        });
+        await tester.pumpWidget(_editor(root, editing, focus, width: width));
+        await tester.pump();
+        final cell = find
+            .descendant(
+              of: find.byType(NoteTableView),
+              matching: find.bySubtype<QuillEditor>(),
+            )
+            .first;
+        return (
+          tester.getRect(find.byType(NoteTableView)),
+          tester.getSize(cell),
+        );
+      }
+
+      final (wide, wideCell) = await layout(900);
+      final (narrow, narrowCell) = await layout(360);
+
+      expect(wide.width, closeTo(900, 1));
+      expect(narrowCell.width, closeTo((640 - 2) / 2, 1));
+      expect(narrowCell.height, wideCell.height);
+      expect(narrow.width, lessThanOrEqualTo(360.5));
+      final scale = narrow.width / 640;
+      expect(narrow.height, closeTo(wide.height * scale, 2));
+
+      final (tiny, tinyCell) = await layout(288);
+      expect(tiny.width, lessThanOrEqualTo(288.5));
+      expect(tinyCell.width, lessThan(150));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 600));
+    },
+  );
+
+  testWidgets('resizing a scaled table follows the pointer', (tester) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final table = NoteTableData(rows: 2, columns: 2);
+    final root = _controller(table);
+    final editing = NoteEmbedEditing();
+    final focus = FocusNode();
+    addTearDown(() {
+      root.dispose();
+      editing.dispose();
+      focus.dispose();
+    });
+    await tester.pumpWidget(_editor(root, editing, focus, width: 360));
+    final firstCell = find
+        .descendant(
+          of: find.byType(NoteTableView),
+          matching: find.bySubtype<QuillEditor>(),
+        )
+        .first;
+    await tester.tap(firstCell);
+    await tester.pumpAndSettle();
+    final before = tester.getRect(firstCell);
+    final logicalBefore = tester.getSize(firstCell).width;
+    final scale = before.width / logicalBefore;
+    expect(scale, lessThan(1));
+    final drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('table_resize_column_0'))),
+    );
+    await drag.moveBy(const Offset(30, 0));
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+    final stored = NoteTableData.fromJson(
+      (root.document.toDelta().first.data as Map)[NoteTableData.type],
+    );
+    expect(stored.columnWidths[0], closeTo(logicalBefore + 30 / scale, 1.5));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 600));
+  });
 }
 
 QuillController _controller(NoteTableData table) => QuillController(
@@ -992,13 +1094,14 @@ Widget _editor(
   FocusNode focus, {
   Note? note,
   bool rebuildOnController = true,
+  double width = 640,
 }) {
   final currentNote = note ?? Note();
   final editorKey = GlobalKey<EditorState>();
   return _app(
     Center(
       child: SizedBox(
-        width: 360,
+        width: width,
         child: Column(
           children: [
             Expanded(

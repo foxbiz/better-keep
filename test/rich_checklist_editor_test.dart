@@ -747,6 +747,26 @@ void main() {
     );
   });
 
+  testWidgets('a save over a note changed elsewhere asks before writing', (
+    tester,
+  ) async {
+    final document = RichChecklistDocument([_item('a', 'First')]);
+    final content = _content('Tasks', document.items);
+    final note = _ChangedElsewhereNote(id: 7, content: content);
+    await _pumpEditor(tester, note: note, title: 'Tasks', document: document);
+
+    await tester.tap(find.text('First', findRichText: true));
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    await tester.pump();
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+
+    expect(note.expected, [content]);
+    expect(find.byType(MaterialBanner), findsOneWidget);
+    expect(find.byType(RichChecklistEditor), findsOneWidget);
+  });
+
   testWidgets('iOS Return creates exactly one new checklist row', (
     tester,
   ) async {
@@ -3553,6 +3573,7 @@ class _RecordingNote extends Note {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     saveCalls++;
     this.title = title;
@@ -3560,6 +3581,28 @@ class _RecordingNote extends Note {
     this.plainText = plainText;
     return id ?? 1;
   }
+}
+
+class _ChangedElsewhereNote extends _RecordingNote {
+  _ChangedElsewhereNote({super.id, super.content});
+
+  final expected = <String?>[];
+
+  @override
+  Future<int> saveEditorSnapshot({
+    required String title,
+    required String content,
+    required String plainText,
+    bool trackSync = true,
+    String? expectedStoredContent,
+  }) async {
+    expected.add(expectedStoredContent);
+    throw const NoteEditorBaseChanged();
+  }
+
+  @override
+  Future<StoredNoteEditorState?> readStoredEditorState() async =>
+      StoredNoteEditorState('Tasks', content ?? '', const {});
 }
 
 class _DeferredSaveNote extends _RecordingNote {
@@ -3575,6 +3618,7 @@ class _DeferredSaveNote extends _RecordingNote {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     saveCalls++;
     if (saveCalls == 1) await _firstSave.future;

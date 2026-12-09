@@ -1284,6 +1284,7 @@ class _RecordingNote extends Note {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     savedTitle = title;
     return saves ? 1 : -1;

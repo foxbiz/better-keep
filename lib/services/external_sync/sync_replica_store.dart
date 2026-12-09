@@ -102,6 +102,38 @@ class SyncReplicaStore {
     return true;
   }
 
+  /// Applies a revision made concurrently with the current, unpublished local
+  /// revision, which the caller then merges into a new local edit.
+  Future<bool> acceptConflicting(Transaction txn, SyncRevision incoming) async {
+    final existing = await current(txn, incoming.kind, incoming.entityId);
+    if (existing == null ||
+        incoming.compareTo(existing) > 0 ||
+        await isPublished(txn, existing)) {
+      return accept(txn, incoming);
+    }
+    _checkIdentity(existing, incoming);
+    if (existing.revisionId == incoming.revisionId) return false;
+    await _setCurrent(txn, incoming);
+    return true;
+  }
+
+  Future<SyncRevision?> incomingRevision(
+    String connectionId,
+    SyncEntityKind kind,
+    String entityId,
+    String revisionId,
+  ) async {
+    final rows = await database.query(
+      'replica_inbox',
+      columns: ['revision'],
+      where: 'scope = ? AND connection_id = ? AND kind = ? AND entity_id = ? AND revision_id = ?',
+      whereArgs: [scope, connectionId, kind.name, entityId, revisionId],
+    );
+    return rows.isEmpty
+        ? null
+        : SyncRevision.decode(rows.single['revision'] as String);
+  }
+
   /// Replaces the current revision with an equivalent one under another
   /// identity. Callers must have verified equal timestamp and content.
   Future<void> adoptEquivalent(Transaction txn, SyncRevision revision) =>

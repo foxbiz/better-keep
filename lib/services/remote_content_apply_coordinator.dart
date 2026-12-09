@@ -120,7 +120,8 @@ class RemoteContentApplyCoordinator {
     }
     if (existing != null && existing.revision == revision) {
       if (existing.state == RemoteContentRetryState.exhausted ||
-          existing.state == RemoteContentRetryState.deferred ||
+          (existing.state == RemoteContentRetryState.deferred &&
+              !existing.isLocalChangeRace) ||
           (existing.nextRetryAt?.isAfter(_now().toUtc()) ?? false)) {
         final result = _fromEntry(existing);
         await onHandled(result);

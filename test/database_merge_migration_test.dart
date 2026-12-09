@@ -5,6 +5,9 @@ import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_revision.dart';
 import 'package:better_keep/services/database.dart';
 import 'package:better_keep/models/note.dart';
+import 'package:better_keep/models/label.dart';
+import 'package:better_keep/models/note_sync_track.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:better_keep/services/import/import_fingerprint_store.dart';
 import 'package:better_keep/services/remote_content_retry_ledger.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +23,115 @@ void main() {
     );
     return rows.isNotEmpty;
   }
+
+  test(
+    'v15 reopens at v16 preserving rows and tracking subsequent edits',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'better-keep-v15-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final path = '${directory.path}/fixture.sqlite';
+      var db = await databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 15,
+          onCreate: (db, _) async {
+            final sql = await File('test/fixtures/schema_v11_sync.sql')
+                .readAsString();
+            for (final statement in sql.split(';')) {
+              if (statement.trim().isNotEmpty) await db.execute(statement);
+            }
+            await upgradeReplicaTables(db, 11, 15);
+            await NoteSyncTrack.createTable(db);
+            await db.insert('note', {
+              'id': 1,
+              'sync_id': 'upgrade-note',
+              'title': 'Keep title',
+              'content': '[{"insert":"Keep text\\n"}]',
+              'labels': 'Work',
+              'reminder':
+                  '{"type":"notification","dateTime":"2030-01-01T12:00:00Z"}',
+            });
+            await db.insert('label', {
+              'id': 1,
+              'sync_id': 'upgrade-label',
+              'name': 'Work',
+            });
+            await db.insert('sync_track', {
+              'local_id': 1,
+              'remote_id': 'upgrade-note',
+              'action': 'upload',
+              'status': 'synced',
+            });
+            await db.insert('note', {
+              'id': 2,
+              'sync_id': 'pending-note',
+              'title': 'Unsynced',
+              'content': '[{"insert":"Pending text\\n"}]',
+            });
+            await db.insert('sync_track', {
+              'local_id': 2,
+              'remote_id': 'pending-note',
+              'action': 'upload',
+              'status': 'pending',
+            });
+            for (final operation in [
+              'insert',
+              'update',
+              'delete',
+              'identity',
+            ]) {
+              await db.execute(
+                'DROP TRIGGER IF EXISTS replica_note_$operation',
+              );
+            }
+            await db.execute('DROP TABLE ${NoteSyncBase.table}');
+          },
+        ),
+      );
+      final notes = await db.query(Note.model);
+      final labels = await db.query(Label.model);
+      final revision = (await SyncMutationJournal.current(
+        db,
+        SyncEntityKind.note,
+        'upgrade-note',
+      ))!;
+      await db.close();
+      db = await databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(version: 16, onUpgrade: upgradeDatabase),
+      );
+      addTearDown(db.close);
+      expect(await db.getVersion(), 16);
+      expect(await db.query(Note.model), notes);
+      expect(await db.query(Label.model), labels);
+      expect(
+        (await SyncMutationJournal.current(
+          db,
+          SyncEntityKind.note,
+          'upgrade-note',
+        ))!.revisionId,
+        revision.revisionId,
+      );
+      expect(
+        (await NoteSyncBase.read(db, 'upgrade-note'))?.revisionId,
+        revision.revisionId,
+      );
+      expect(await NoteSyncBase.read(db, 'pending-note'), isNull);
+      await db.update('note', {'title': 'After upgrade'}, where: 'id = 1');
+      final base = (await NoteSyncBase.read(db, 'upgrade-note'))!;
+      expect(base.snapshot!['title'], 'Keep title');
+      expect(
+        (await SyncMutationJournal.current(
+          db,
+          SyncEntityKind.note,
+          'upgrade-note',
+        ))!.revisionId,
+        isNot(revision.revisionId),
+      );
+    },
+  );
 
   test(
     'v14 reopens at v15 preserving notes, labels, reminders and revisions',

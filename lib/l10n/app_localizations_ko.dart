@@ -924,6 +924,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get errorSavingNote => '노트 저장 오류';
 
   @override
+  String get noteEditsSavedAsCopy => '이 노트가 다른 기기에서 변경되어 편집한 내용을 새 노트로 저장했습니다.';
+
+  @override
   String get notes => '노트';
 
   @override

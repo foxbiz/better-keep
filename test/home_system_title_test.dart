@@ -1387,6 +1387,7 @@ class _SlowNote extends Note {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     final result = await saving.future;
     if (result >= 0) this.title = title;

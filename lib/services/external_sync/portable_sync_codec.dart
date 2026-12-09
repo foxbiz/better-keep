@@ -77,6 +77,14 @@ class PortableSyncCodec {
       'pagePattern',
     ],
   };
+
+  /// Attachment fields every device stores alike; file paths differ.
+  static Map<String, List<String>> get portableAttachmentFields =>
+      _attachmentFields;
+
+  /// Attachment fields naming local files, whose paths differ by device.
+  static Map<String, List<String>> get localFileFields => _fileFields;
+
   static const _fileFields = {
     'image': ['src'],
     'audio': ['src'],
@@ -405,6 +413,7 @@ class PortableSyncCodec {
       payloadObjectId: revision.payloadObjectId,
       blobIds: revision.blobIds,
       contentFingerprint: _fingerprint(payload, cipher),
+      parentRevisionId: revision.parentRevisionId,
       legacyContentFingerprints: _legacyFingerprints(payload, cipher),
     );
   }

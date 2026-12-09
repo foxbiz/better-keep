@@ -12,6 +12,10 @@ import 'package:flutter/material.dart';
 class NoteAttachmentsCarousel extends StatefulWidget {
   final double height;
   final Note note;
+
+  /// False once the open note can take no more changes: images only preview
+  /// and sketches do not open for drawing.
+  final bool editable;
   final void Function()? onPop;
   final ScrollController? scrollController;
 
@@ -21,6 +25,7 @@ class NoteAttachmentsCarousel extends StatefulWidget {
     this.height = 250,
     required this.note,
     this.scrollController,
+    this.editable = true,
   });
 
   @override
@@ -96,6 +101,7 @@ class _NoteAttachmentsCarouselState extends State<NoteAttachmentsCarousel> {
                         image: image,
                         attachment: attachment,
                         heroTag: heroTag,
+                        previewOnly: !widget.editable,
                       ),
                     );
 
@@ -136,22 +142,26 @@ class _NoteAttachmentsCarouselState extends State<NoteAttachmentsCarousel> {
                   bottom: 8,
                 ),
                 child: GestureDetector(
-                  onTap: () async {
-                    await openBesideNote(
-                      context,
-                      SketchPage(
-                        note: widget.note,
-                        sketch: sketch,
-                        heroTag: heroTag,
-                        initialIndex: sketchIndex >= 0 ? sketchIndex : null,
-                      ),
-                      noteStaysEditable: true,
-                    );
+                  onTap: !widget.editable
+                      ? null
+                      : () async {
+                          await openBesideNote(
+                            context,
+                            SketchPage(
+                              note: widget.note,
+                              sketch: sketch,
+                              heroTag: heroTag,
+                              initialIndex: sketchIndex >= 0
+                                  ? sketchIndex
+                                  : null,
+                            ),
+                            noteStaysEditable: true,
+                          );
 
-                    if (widget.onPop != null) {
-                      widget.onPop!();
-                    }
-                  },
+                          if (widget.onPop != null) {
+                            widget.onPop!();
+                          }
+                        },
                   child: sketch.previewImage != null
                       ? Hero(
                           tag: heroTag!,

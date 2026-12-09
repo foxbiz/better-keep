@@ -957,6 +957,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errorSavingNote => 'Error saving note';
 
   @override
+  String get noteEditsSavedAsCopy =>
+      'This note changed on another device, so your edits were saved as a new note.';
+
+  @override
   String get notes => 'Notes';
 
   @override

@@ -963,6 +963,10 @@ class AppLocalizationsPt extends AppLocalizations {
   String get errorSavingNote => 'Erro ao salvar nota';
 
   @override
+  String get noteEditsSavedAsCopy =>
+      'Esta nota foi alterada em outro dispositivo, então suas edições foram salvas como uma nova nota.';
+
+  @override
   String get notes => 'Notas';
 
   @override

@@ -82,6 +82,19 @@ Sign-out closes the account and rotates its local file directory. The account_fi
 
 Authenticated startup is owned by the post-sign-in coordinator. The loading view must not automatically retry sign-in or set an encryption error based on elapsed time. Connection failures show localized connection guidance and an explicit Retry. Approved local sessions open Home automatically while cloud verification is unavailable; startup screens do not offer a redundant Continue Offline action. An interrupted registration with no authoritative device identity must resolve to explicit recovery, and nonauthoritative reads remain retryable rather than caching unfinished initialization. Optional native avatar downloads are bounded, shared between startup and widgets, and run outside required account initialization. Avatar results are account/session guarded and cached under the account library's profile_cache directory without new shared preference writes; pruning never lists the full note directory. Legacy preference paths are published only after checking file existence. Sign-out does not wait for optional avatar I/O; late writers remove their captured retired-account file and best-effort delete its empty retired library without recursion. Avatar URL changes prune only same-account cache files after a replacement is available; legacy shared support roots and unrelated files are preserved.
 
+## Tables on narrow screens
+
+Home cards retain the table-count badge instead of rendering table previews.
+
+Top-level tables lay out at no less than 640 dp (`_referenceWidth` in
+`note_table_embed.dart`) and are scaled down with a `FittedBox` to fit narrower
+editors, so wrapping, proportions and row fit match larger devices. Tables that
+would need less than 0.5× are not scaled: their default columns are sized for
+the editor width, and wider tables scroll horizontally. Nested and
+static preview tables are never scaled. Resize drags divide pointer movement by
+the scale and keep the starting scale until the drag ends. Culling converts the
+visible range into the scaled coordinate space.
+
 ## Home navigation and startup
 
 Home navigation uses `home_layout.dart`: a persistent sidebar requires at least
@@ -246,10 +259,13 @@ better-keep/
 │   ├── services/                 # Business logic & platform services
 │   │   ├── external_sync/        # Replica engine, provider adapters, OAuth, encrypted credentials
 │   │   ├── attachment_startup_cleanup.dart # Native reference-aware source maintenance
-│   │   ├── database.dart         # SQLite initialization & migrations (v15)
+│   │   ├── database.dart         # SQLite initialization & migrations (v16)
 │   │   ├── auth_service.dart     # Firebase Auth (1838 lines)
 │   │   ├── note_sync_service.dart
 │   │   ├── note_sync_batch.dart   # Defers the grid and reminders during large initial restores
+│   │   ├── note_content_merge.dart # Three-way editor merge of concurrent note revisions
+│   │   ├── note_sync_base.dart   # Per-note shared revision, snapshot and conflict detection
+│   │   ├── note_sync_conflict_resolver.dart # Merges a concurrent remote revision as a new local edit
 │   │   ├── label_sync_service.dart
 │   │   ├── remote_sync_cache_service.dart
 │   │   ├── file_system.dart      # Cross-platform file I/O (conditional imports)
@@ -387,7 +403,7 @@ No named routes or router package. All navigation uses `Navigator.push()` / `Nav
 
 ### Database: SQLite with Manual Migrations
 
-- **Version**: 15 (handled in `database.dart`)
+- **Version**: 16 (handled in `database.dart`)
 - **Tables**: `note`, `label`, `note_image`, `note_recording`, `sketch`, `reminder`, `note_sync_track`, `file_sync_track`, `label_sync_track`, `pending_remote_sync`
 - **External replica tables**: `replica_entities`, `replica_acknowledgements`, `replica_inbox`, `replica_cursors`, `replica_signal_outbox`, `replica_connection_status`, `replica_upload_intents`, `replica_attachment_cache`, `replica_object_sources`, `replica_local_versions`, `replica_write_guard`
 - **Base Model**: `base_model.dart` — all models extend this, get pub/sub events, `toMap()`/`fromMap()`
@@ -409,6 +425,8 @@ No named routes or router package. All navigation uses `Navigator.push()` / `Nav
 3. Pull: Firestore live listeners update local DB in real-time
 4. `local_id` mapping prevents duplicates on reinstall
 5. Attachments synced to Firebase Storage (encrypted with UMK when E2EE active)
+6. The note editor never writes over a revision it has not seen. It records the stored content it derives from (`_baseStoredContent`); `Note.saveEditorSnapshot(expectedStoredContent:)` refuses the write with `NoteEditorBaseChanged` when the stored row differs (checked again inside the write transaction). The editor then three-way merges (`services/note_content_merge.dart`) and saves the result. Opening a note and remote-sync note events merge the stored revision into the open editor; remote-sync events also refresh the editor's in-memory metadata through `Note.adoptStoredMetadata()` (mutation-ordered), because metadata-only saves write the whole row. A disposed editor merges its last snapshot without the UI. The merge is line-based (diff3 over Quill lines): paragraphs changed on one side win, a paragraph changed on both sides keeps both versions, and tables with the same ID merge cell by cell (both reshaped → both tables kept, the local copy with a new ID). The base advances only after the merged text is shown.
+7. Sync never orders concurrent edits by clock alone. `note_sync_base` (`services/note_sync_base.dart`) holds, per note, the last revision this device knows another replica holds (set by `SyncMutationJournal.received` and by `NoteSyncBase.published` after a Firebase push or provider acknowledgement) and a snapshot of the note taken by the journal's note update trigger at the first local edit from it. A local edit is unshared while the journal revision differs from that base; an incoming revision newer than the base then conflicts, whatever its timestamp. Firebase pushes yield to such a remote revision (`NoteSyncBase.remoteSupersedes`) and pulls, remote deletions and external provider passes apply it and then write the merge as a new local edit in the same transaction (`NoteSyncConflictResolver`): content through the editor merge with the snapshot as ancestor (a two-way merge keeping every line when there is no snapshot), metadata field by field, labels and attachments as sets. A local edit is kept over a concurrent remote deletion, and a remote edit over a concurrent local deletion. External revisions carry an optional `parentRevisionId` (ignored by older clients); a revision whose parent is the parent of this device's own published edit is a sibling, merged by the side whose revision orders lower, and the engine captures merged edits before publishing. Notes without a recorded base (before v16, until first synced) and locked notes keep newest-wins ordering. `note_sync_base` also keeps `sent` (the fields of up to eight revisions this device captured for upload, written by `NoteSyncBase.captured`) and `parent_snapshot`: publishing snapshots the fields actually sent, so an edit made during an upload merges against the published edit, and a revision this device sent is never a conflict when it returns. A snapshot is the merge ancestor only when the incoming revision is known to derive from it: its parent is the base (or reaches it through known revisions), its parent is this device's own published parent (sibling), or the store is linear (Firebase pulls pass `linear: true`, because pushes yield to newer server revisions). Otherwise, such as an older client's revision without a parent or one that branched before this device's last publish, the merge is two-way and keeps both sides. Attachments are identified by id or portable fields (never the device-local path) and each one both sides hold merges against its ancestor: a one-sided change wins, a removal holds unless the other side changed the attachment, and an attachment changed on both sides keeps the incoming version. "Changed" means different portable fields or different file contents (files are hashed when their paths differ from the ancestor's, and only for attachments this device changed or removed), because a stored hash can predate an edit; the sketch page now sets `strokesContentHash` from the bytes it writes for unlocked notes. An unreadable file compares by path, so an ancestor file removed by cleanup makes that side count as changed. Locked notes keep no merge content: the journal update trigger skips snapshots when either side of the update is locked and clears `note_sync_base` content, `parent_snapshot` and `sent` when a note becomes locked; captured locked rows keep only their revision id, and first use of the table per database replaces older triggers and clears content kept for notes already locked. Metadata-only changes (pin, color, labels, archive, read-only) go through `Note.updateMetadata`, which re-reads the stored row inside the mutation queue and never writes this instance's title, content or attachments; metadata adoption keeps held attachment objects and unsaved ids, and copies the stored data into the image, sketch or recording object a held attachment already has (`assignFrom`), because open viewers and sketch pages find it by identity. A local `save()` refuses to write when the stored lock state differs from the instance's, so an open editor never undoes a lock made elsewhere; `lock` refuses a row already locked and lock removal a row already unlocked. The sketch page remembers the strokes file it loaded for each sketch; if the sketch took a file with different contents meanwhile (saved elsewhere), its drawing is saved as a new sketch with its own files (strokes, preview and a copy of any background, since removing a sketch deletes its files) instead of replacing that change. Paths alone do not count, because external sync materializes unchanged files at new paths. Locking and removing a lock write the note's stored sync identity (a new note gets one); writing the row without it used to journal the identity as deleted. `SyncMutationJournal.restoreLostNoteIdentities` runs at every database open and restores such identities from the journal (only a deletion journaled after the note was created, since an earlier one belongs to a previous note with the same local id) or else Firebase sync tracking, unless another note holds them, which republishes those notes. Remote merges into an open editor stay out of its undo history and do not take focus. The checklist editor saves against its last persisted content and shows its changed-elsewhere banner when refused. If the stored note becomes unreadable to an open editor (for example locked on another device), its unlocked edits are saved as a new note with copies of its attachments (same ids, own files, `NoteEditorActionService.copyAttachments`) and the whole editor becomes read-only: title, toolbar, attachments and checkboxes. Editing stops before the copy is made, and the copy takes a fresh snapshot, so nothing typed meanwhile is lost; a copy whose save reports failure but whose row exists (found by sync identity, since a failed save clears the local id) counts as recovered; copied files are deleted only when the copy has no stored row. Checkboxes, Read Only and Lock are off while the copy is being made, not only after. After recovery the menu hides Read Only and Lock, recordings cannot be deleted or renamed, images only preview, and sketches and checklist editors do not open. A table reshaped on one side and resized on the other keeps both tables. Concurrent title edits keep one title (local in the editor merge, remote in a two-way merge).
 
 ### External Sync and Large Libraries
 
@@ -540,7 +558,7 @@ npm run release
 
 ---
 
-## Database Schema (SQLite v15)
+## Database Schema (SQLite v16)
 
 ```sql
 note: id, local_id, title, content (Quill Delta JSON), labels (comma-separated),
@@ -556,6 +574,9 @@ note_sync_track: id, note_id, synced, updated_at
 file_sync_track: id, attachment_id, attachment_type, synced, ...
 label_sync_track: id, label_id, synced, updated_at
 pending_remote_sync: id, item_id, item_type, operation, ...
+note_sync_base: entity_id (PK), revision_id, modified_at_micros, deleted, own_parent_id,
+      snapshot, title, content, labels, color, locked, pinned, trashed, archived,
+      read_only, completed, reminder, attachments
 ```
 
 ---
@@ -588,8 +609,25 @@ pending_remote_sync: id, item_id, item_type, operation, ...
 
 ## External sync and release boundaries
 
+- Concurrent text merges combine non-overlapping line edits in document order,
+  including edits to adjacent paragraphs. An edited note survives a concurrent
+  move to Trash; only two trashed sides keep a conflict result trashed. The surviving
+  edit retains its pin, archive and read-only state instead of Trash's derived
+  metadata changes. New merge
+  revisions advance past both source revisions even when the local clock is ahead.
+- Guarded editor snapshots retain the checked stored metadata, so a text save
+  cannot revert a remote pin, label or attachment update. Retry and disposed-editor
+  merges also adopt stored metadata before saving their combined text.
+- Upgrading v12–v15 to v16 seeds merge bases for current revisions already
+  acknowledged by an external provider or marked synced in Firebase tracking.
+  Pending revisions without matching acknowledgement are not marked shared.
+- `NOTE_MERGE_QA=true` selects the native conflict matrix in
+  `integration_test/external_sync_platform_test.dart`: real platform storage and
+  crypto with isolated Drive/Dropbox HTTP fixtures, including repeated idle passes.
+  It does not authenticate with a live provider or replace live-account acceptance.
+
 - Drive, Dropbox, Nextcloud and WebDAV use a shared replica engine with independent provider acknowledgements, cursors and retry state. Switching providers must not reuse another provider's acknowledgement.
-- SQLite v15 adds `replica_local_versions.change` (created/edited/trashed/restored/archived/unarchived/deleted, written by the journal triggers; upgrades from v12–v14 drop and reinstall them) plus indexes on `replica_local_versions(kind, local_id)` and `replica_acknowledgements(scope, kind, entity_id, revision_id)`; the v15 upgrade also creates any missing replica tables. Upload progress carries the change shared by every pending note (`NoteTransfer.change`) and the pill names it, e.g. "Archiving notes"; mixed or unrecorded changes say "Saving changes". Built-in Firebase uploads read the same journal by local note ID. SQLite v14 adds `replica_upload_intents` to resume interrupted outgoing work for each account, library and connection generation. SQLite v13 retains the v12 local mutation journal and replica tables and adds `replica_cursors.checked_notes`. A non-null count (including the migration default 0) means discovery is incomplete; null means discovery finished and pending downloads can resume first. Each page and checkpoint commit together. On a listing failure, valid staged notes are applied before the original failure is reported; cancellation never starts fallback work. Slow partial scans still finish discovery before normal downloads so their totals remain stable. Built-in Firebase sync keeps its existing remote format, with transactional version checks; concurrent pushes are bounded and drain before teardown.
+- SQLite v16 adds `note_sync_base` and reinstalls the journal triggers so note updates snapshot the shared revision (see sync item 7). SQLite v15 adds `replica_local_versions.change` (created/edited/trashed/restored/archived/unarchived/deleted, written by the journal triggers; upgrades from v12–v14 drop and reinstall them) plus indexes on `replica_local_versions(kind, local_id)` and `replica_acknowledgements(scope, kind, entity_id, revision_id)`; the v15 upgrade also creates any missing replica tables. Upload progress carries the change shared by every pending note (`NoteTransfer.change`) and the pill names it, e.g. "Archiving notes"; mixed or unrecorded changes say "Saving changes". Built-in Firebase uploads read the same journal by local note ID. SQLite v14 adds `replica_upload_intents` to resume interrupted outgoing work for each account, library and connection generation. SQLite v13 retains the v12 local mutation journal and replica tables and adds `replica_cursors.checked_notes`. A non-null count (including the migration default 0) means discovery is incomplete; null means discovery finished and pending downloads can resume first. Each page and checkpoint commit together. On a listing failure, valid staged notes are applied before the original failure is reported; cancellation never starts fallback work. Slow partial scans still finish discovery before normal downloads so their totals remain stable. Built-in Firebase sync keeps its existing remote format, with transactional version checks; concurrent pushes are bounded and drain before teardown.
 - Free supports manual external sync. Lite/Pro add automatic external updates. Pro is required for built-in uploads, not downloads. Paused built-in sync still downloads notes, media, labels and ordering on every plan. `firebaseDownloads` in the confirmed sync preference prevents an external-provider pause/clear from silently attaching Firebase; legacy missing values retain built-in recovery. Deploy its rules and the Functions clear-selection writer before the client. Local unsynced edits remain queued.
 - New local note IDs are reserved through the shared Note allocator by save, lock, and external restore. The restore path retains its sync-tracking maximum and existing-identity reuse rules. IDs are opaque, not timestamps; the process reservation can advance beyond the clock across rollbacks/account switches. Use created_at for creation time. Firebase incoming IDs remain hints: row and sync-track ownership are checked before attachment preparation and again inside the commit. Identity collisions retry through ID resolution instead of replacing a different local note.
 - Device-list rendering uses `UserDevicesSection` for the compact three-row profile list and full device route. Main-device authorization remains in the existing device manager.

@@ -8,6 +8,8 @@ import 'package:better_keep/services/firebase_sync_preference.dart';
 import 'package:better_keep/services/external_sync/firebase_sync_version.dart';
 import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_version.dart';
+import 'package:better_keep/services/note_sync_base.dart';
+import 'package:better_keep/services/note_sync_conflict_resolver.dart';
 import 'package:better_keep/services/cloud_operation.dart';
 import 'package:better_keep/services/attachment_repair_coordinator.dart';
 import 'package:better_keep/services/downloaded_attachment_batch.dart';
@@ -2241,6 +2243,7 @@ class NoteSyncService {
           if (logical.deleted != deleted) {
             throw StateError('Note version does not match local content');
           }
+          await NoteSyncBase.captured(txn, logical, row);
           return (row: row, version: logical);
         });
         if (captured == null) {
@@ -2289,6 +2292,7 @@ class NoteSyncService {
         }
         _ensureUMKAvailable(umk);
         if (sync.remoteId == null) await sync.claimRemoteId(version.entityId);
+        final base = await NoteSyncBase.read(AppState.db, version.entityId);
         // The read and final replacement share a Firestore transaction. A newer
         // remote edit arriving during media upload cannot be overwritten.
         final remoteWinner = await FirebaseSyncMigration.retry(
@@ -2313,9 +2317,10 @@ class NoteSyncService {
                 version.entityId,
                 remote,
               );
-              final comparison = current.compareTo(version);
-              if (comparison > 0) return remote;
-              if (comparison == 0) return null;
+              if (current.compareTo(version) == 0) return null;
+              if (NoteSyncBase.remoteSupersedes(current, version, base)) {
+                return remote;
+              }
             }
             transaction.set(ref, payload);
             return null;
@@ -2340,6 +2345,13 @@ class NoteSyncService {
           return;
         }
         requireCloudOperation();
+        await AppState.db.transaction(
+          (txn) => NoteSyncBase.published(
+            txn,
+            version,
+            parentRevisionId: base?.revisionId,
+          ),
+        );
         if (version.deleted) {
           // Source files may still be referenced by another device's winning
           // revival. Keep them until reference-aware history collection exists.
@@ -3003,6 +3015,10 @@ class NoteSyncService {
       remoteId,
     );
     final note = await Note.findBySyncId(remoteId);
+    if (await NoteSyncBase.detect(AppState.db, incoming, linear: true) !=
+        null) {
+      return true;
+    }
     if (local != null) {
       final comparison = incoming.compareTo(local);
       if (comparison != 0) return comparison > 0;
@@ -3039,6 +3055,7 @@ class NoteSyncService {
     );
     final db = AppState.db;
     Note? removed;
+    Note? kept;
     await db.transaction((txn) async {
       requireCloudOperation();
       final current = await SyncMutationJournal.current(
@@ -3046,7 +3063,12 @@ class NoteSyncService {
         SyncEntityKind.note,
         remoteDocId,
       );
-      if (current != null && incoming.compareTo(current) <= 0) return;
+      final conflict = await NoteSyncBase.detect(txn, incoming, linear: true);
+      if (conflict == null &&
+          current != null &&
+          incoming.compareTo(current) <= 0) {
+        return;
+      }
       final notes = await txn.query(
         Note.model,
         where: 'sync_id = ?',
@@ -3062,6 +3084,20 @@ class NoteSyncService {
           : tracks.isNotEmpty
           ? tracks.single['local_id'] as int
           : localId;
+      if (conflict != null && notes.isNotEmpty) {
+        await SyncMutationJournal.withoutCapture(
+          txn,
+          () => SyncMutationJournal.received(txn, incoming, id.toString()),
+        );
+        kept = await NoteSyncConflictResolver.keepLocal(
+          txn,
+          localRow: notes.single,
+          localId: id,
+          after: conflict.local,
+        );
+        requireCloudOperation();
+        return;
+      }
       if (notes.isNotEmpty && current == null) {
         final time = DateTime.tryParse(
           notes.single['updated_at']?.toString() ?? '',
@@ -3094,6 +3130,10 @@ class NoteSyncService {
     if (removed != null && cloudOperationIsCurrent()) {
       removed!.notifyWithOrigin('deleted', ModelChangeOrigin.remoteSync);
       ReminderCoordinator.instance.requestReconciliation();
+    }
+    if (kept != null && cloudOperationIsCurrent()) {
+      kept!.notifyWithOrigin('updated', ModelChangeOrigin.remoteSync);
+      unawaited(sync());
     }
   }
 
@@ -3185,7 +3225,14 @@ class NoteSyncService {
       SyncEntityKind.note,
       remoteDocId,
     );
-    if (localVersion != null && incomingVersion.compareTo(localVersion) < 0) {
+    final conflict = await NoteSyncBase.detect(
+      downloads.database,
+      incomingVersion,
+      linear: true,
+    );
+    if (conflict == null &&
+        localVersion != null &&
+        incomingVersion.compareTo(localVersion) < 0) {
       return const RemoteNoteApplyResult.success();
     }
 
@@ -3298,6 +3345,8 @@ class NoteSyncService {
       incoming: updatedNoteData,
       commitAttachments: downloads.commitMappings,
       incomingVersion: incomingVersion,
+      resolveConflict: conflict != null,
+      onMerged: () => unawaited(sync()),
     );
     downloads.committed = committed == RemoteNoteCommitResult.applied;
     if (committed == RemoteNoteCommitResult.staleSession) {

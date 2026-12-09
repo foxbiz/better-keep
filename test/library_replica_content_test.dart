@@ -2,6 +2,8 @@ import 'support/dropbox_http_fixture.dart';
 import 'support/drive_http_fixture.dart';
 
 import 'package:better_keep/services/cloud_operation.dart';
+import 'package:better_keep/services/database.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 
 import 'package:better_keep/services/note_lock_transaction_service.dart';
 import 'package:better_keep/models/app_progress.dart';
@@ -17,6 +19,7 @@ import 'dart:typed_data';
 import 'package:better_keep/services/file_system_base.dart';
 
 import 'package:better_keep/models/note.dart';
+import 'package:better_keep/models/note_table.dart';
 import 'package:better_keep/models/label.dart';
 import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/models/file_sync_track.dart';
@@ -1115,6 +1118,316 @@ void main() {
     expect(await b.store.inbox('drive'), isEmpty);
     await a.engine.sync(remote);
     expect((await a.db.query('note')).single['title'], 'Local concurrent edit');
+  });
+
+  group('concurrent edits', () {
+    var clock = DateTime.utc(2026, 3, 1);
+    String stamp() =>
+        (clock = clock.add(const Duration(minutes: 1))).toIso8601String();
+    Future<void> edit(_Device device, List<String> lines) {
+      clock = clock.add(const Duration(minutes: 1));
+      return device.db.update('note', {
+        'content': jsonEncode([
+          {'insert': '${lines.join('\n')}\n'},
+        ]),
+        'updated_at': clock.toIso8601String(),
+      }, where: "sync_id = 'note-id'");
+    }
+
+    Future<String> body(_Device device) async {
+      final row = (await device.db.query(
+        'note',
+        where: "sync_id = 'note-id'",
+      )).single;
+      final ops = jsonDecode(row['content'] as String) as List;
+      return ops.map((op) => (op as Map)['insert']).join();
+    }
+
+    Future<_Remote> shared() async {
+      await a.note();
+      final remote = _Remote('drive');
+      await a.engine.sync(remote);
+      await b.engine.sync(remote);
+      await edit(a, ['Intro', 'Middle', 'End']);
+      await a.engine.sync(remote);
+      await b.engine.sync(remote);
+      expect(await body(b), 'Intro\nMiddle\nEnd\n');
+      return remote;
+    }
+
+    test(
+      'concurrent metadata and image additions survive on both replicas',
+      () async {
+        final remote = await shared();
+        final first = await a.source('first.png', [1, 2, 3]);
+        final second = await b.source('second.png', [4, 5, 6]);
+        Map<String, Object?> image(String id, String source) => {
+          'id': id,
+          'type': 'image',
+          'data': {
+            'src': source,
+            'aspectRatio': '1:1',
+            'lastModified': id,
+            'size': 3,
+            'index': 0,
+          },
+        };
+        await a.db.update('note', {
+          'color': '4294901760',
+          'pinned': 1,
+          'attachments': jsonEncode([image('first', first)]),
+        });
+        await b.db.update('note', {
+          'labels': 'Work,Travel',
+          'attachments': jsonEncode([image('second', second)]),
+        });
+        await a.engine.sync(remote);
+        await b.engine.sync(remote);
+        await a.engine.sync(remote);
+        for (final device in [a, b]) {
+          final row = (await device.db.query('note')).single;
+          expect(row['color'], '4294901760');
+          expect(row['pinned'], 1);
+          expect(row['labels'], 'Work,Travel');
+          final images = jsonDecode(row['attachments'] as String) as List;
+          expect(images, hasLength(2));
+          for (final image in images) {
+            expect(
+              await File(image['data']['src'] as String).readAsBytes(),
+              image['id'] == 'first' ? [1, 2, 3] : [4, 5, 6],
+            );
+          }
+        }
+        final published = remote.publishCalls;
+        await b.engine.sync(remote);
+        await a.engine.sync(remote);
+        expect(remote.publishCalls, published);
+      },
+    );
+
+    for (final scenario in ['different cells', 'same cell', 'new row']) {
+      test(
+        'table conflicts converge without repeated uploads: $scenario',
+        () async {
+          final remote = await shared();
+          String tableBody(Map<String, String> cells, {int rows = 3}) =>
+              jsonEncode([
+                {
+                  'insert': {
+                    NoteTableData.type: {
+                      'id': 'shared-table',
+                      'rows': rows,
+                      'columns': 2,
+                      'cells': {
+                        for (final cell in cells.entries)
+                          cell.key: [
+                            {'insert': '${cell.value}\n'},
+                          ],
+                      },
+                    },
+                  },
+                },
+                {'insert': '\n'},
+              ]);
+          await a.db.update('note', {
+            'content': tableBody({}),
+            'updated_at': stamp(),
+          });
+          await a.engine.sync(remote);
+          await b.engine.sync(remote);
+          await a.db.update('note', {
+            'content': tableBody({
+              '0:0': 'A edit',
+            }, rows: scenario == 'new row' ? 4 : 3),
+            'updated_at': stamp(),
+          });
+          await b.db.update('note', {
+            'content': tableBody({
+              scenario == 'same cell' ? '0:0' : '2:1': 'B edit',
+            }),
+            'updated_at': stamp(),
+          });
+          await a.engine.sync(remote);
+          await b.engine.sync(remote);
+          await a.engine.sync(remote);
+          final expected = (await a.db.query('note')).single['content'];
+          expect(expected, allOf(contains('A edit'), contains('B edit')));
+          final ops = jsonDecode(expected as String) as List;
+          final tables = [
+            for (final op in ops)
+              if (op['insert'] is Map) op['insert'][NoteTableData.type],
+          ];
+          expect(tables, hasLength(scenario == 'new row' ? 2 : 1));
+          if (scenario == 'same cell') {
+            expect(
+              (tables.single['cells']['0:0'] as List)
+                  .map((op) => op['insert'])
+                  .join(),
+              'A edit\nB edit\n',
+            );
+          }
+          final published = remote.publishCalls;
+          for (var pass = 0; pass < 3; pass++) {
+            for (final device in [a, b]) {
+              await device.engine.sync(remote);
+              expect(
+                (await device.db.query('note')).single['content'],
+                expected,
+              );
+              expect(await device.store.pending('drive'), isEmpty);
+            }
+          }
+          expect(remote.publishCalls, published);
+        },
+      );
+    }
+
+    test(
+      'a stale device merges its edit into revisions it had not seen',
+      () async {
+        final remote = await shared();
+        await edit(a, ['Intro from A', 'Middle', 'End']);
+        await a.engine.sync(remote);
+        await edit(b, ['Intro', 'Middle', 'End from B']);
+        await b.engine.sync(remote);
+        expect(await body(b), 'Intro from A\nMiddle\nEnd from B\n');
+        await a.engine.sync(remote);
+        expect(await body(a), 'Intro from A\nMiddle\nEnd from B\n');
+        await b.engine.sync(remote);
+        expect(await body(b), 'Intro from A\nMiddle\nEnd from B\n');
+        expect(await b.store.pending('drive'), isEmpty);
+        expect(await a.store.pending('drive'), isEmpty);
+      },
+    );
+
+    test(
+      'upgraded provider acknowledgements protect the first concurrent edit',
+      () async {
+        final remote = await shared();
+        for (final device in [a, b]) {
+          await device.db.delete(NoteSyncBase.table);
+          await upgradeReplicaTables(device.db, 15, 16);
+          expect(await NoteSyncBase.read(device.db, 'note-id'), isNotNull);
+        }
+        await edit(a, ['A after upgrade', 'Middle', 'End']);
+        await edit(b, ['Intro', 'Middle', 'B after upgrade']);
+        await a.engine.sync(remote);
+        await b.engine.sync(remote);
+        await a.engine.sync(remote);
+        for (final device in [a, b]) {
+          expect(
+            await body(device),
+            'A after upgrade\nMiddle\nB after upgrade\n',
+          );
+        }
+      },
+    );
+
+    test(
+      'the same paragraph edited on both devices keeps both versions',
+      () async {
+        final remote = await shared();
+        await edit(a, ['Intro', 'Middle by A', 'End']);
+        await a.engine.sync(remote);
+        await edit(b, ['Intro', 'Middle by B', 'End']);
+        await b.engine.sync(remote);
+        await a.engine.sync(remote);
+        for (final device in [a, b]) {
+          expect(await body(device), 'Intro\nMiddle by A\nMiddle by B\nEnd\n');
+        }
+      },
+    );
+
+    test(
+      'edits published at the same time are merged by the older side',
+      () async {
+        final remote = await shared();
+        await edit(a, ['Intro from A', 'Middle', 'End']);
+        await a.engine.sync(remote);
+        final fromA = remote.revisions.removeLast();
+        await edit(b, ['Intro', 'Middle', 'End from B']);
+        await b.engine.sync(remote);
+        final fromB = remote.revisions.last;
+        expect(fromA.parentRevisionId, fromB.parentRevisionId);
+        remote.revisions.add(fromA);
+        await b.engine.sync(remote);
+        expect(await body(b), 'Intro\nMiddle\nEnd from B\n');
+        await a.engine.sync(remote);
+        expect(await body(a), 'Intro from A\nMiddle\nEnd from B\n');
+        await b.engine.sync(remote);
+        expect(await body(b), 'Intro from A\nMiddle\nEnd from B\n');
+      },
+    );
+
+    test(
+      'a newer remote edit applied without local changes is not a conflict',
+      () async {
+        final remote = await shared();
+        final published = remote.revisions.length;
+        await edit(a, ['Intro', 'Middle', 'End', 'More']);
+        await a.engine.sync(remote);
+        await b.engine.sync(remote);
+        expect(await body(b), 'Intro\nMiddle\nEnd\nMore\n');
+        expect(remote.revisions, hasLength(published + 1));
+        expect(
+          remote.revisions.last.parentRevisionId,
+          remote.revisions[published - 1].revisionId,
+        );
+      },
+    );
+
+    for (final localTrashed in [false, true]) {
+      test(
+        'concurrent trash and edit converge: local trash $localTrashed',
+        () async {
+          final remote = await shared();
+          final deleting = localTrashed ? b : a;
+          final editing = localTrashed ? a : b;
+          await edit(editing, ['Intro', 'Edited', 'End']);
+          await deleting.db.update('note', {
+            'trashed': 1,
+            'read_only': 1,
+            'pinned': 0,
+            'archived': 0,
+          }, where: "sync_id = 'note-id'");
+          await a.engine.sync(remote);
+          await b.engine.sync(remote);
+          await a.engine.sync(remote);
+          final published = remote.publishCalls;
+          for (var pass = 0; pass < 3; pass++) {
+            for (final device in [a, b]) {
+              await device.engine.sync(remote);
+              expect(await body(device), 'Intro\nEdited\nEnd\n');
+              expect((await device.db.query('note')).single['trashed'], 0);
+              expect((await device.db.query('note')).single['read_only'], 0);
+              expect(await device.store.pending('drive'), isEmpty);
+            }
+          }
+          expect(remote.publishCalls, published);
+        },
+      );
+    }
+
+    test('a local edit survives a newer concurrent remote deletion', () async {
+      final remote = await shared();
+      await edit(b, ['Intro', 'Middle', 'End', 'Kept by B']);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await a.db.delete('note', where: "sync_id = 'note-id'");
+      await a.engine.sync(remote);
+      await b.engine.sync(remote);
+      expect(await body(b), 'Intro\nMiddle\nEnd\nKept by B\n');
+      await a.engine.sync(remote);
+      expect(await body(a), 'Intro\nMiddle\nEnd\nKept by B\n');
+    });
+
+    test('a remote edit survives a concurrent local deletion', () async {
+      final remote = await shared();
+      await edit(a, ['Intro', 'Middle', 'End', 'Added by A']);
+      await a.engine.sync(remote);
+      await b.db.delete('note', where: "sync_id = 'note-id'");
+      await b.engine.sync(remote);
+      expect(await body(b), 'Intro\nMiddle\nEnd\nAdded by A\n');
+    });
   });
 
   test('missing media cannot publish partial notes and retries preserve the journal revision', () async {

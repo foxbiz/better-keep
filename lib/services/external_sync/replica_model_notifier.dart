@@ -43,7 +43,7 @@ class ReplicaModelNotifier {
     );
     return isCurrent() &&
         current != null &&
-        current.compareTo(change.revision) == 0;
+        current.compareTo(change.merged ?? change.revision) == 0;
   }
 
   Future<void> apply(SyncAppliedChange change) async {

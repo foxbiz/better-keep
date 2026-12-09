@@ -631,6 +631,7 @@
 	"@noteDuplicated": { "description": "Note duplicated message" },
 
 	"errorSavingNote": "Not kaydedilirken hata oluştu",
+	"noteEditsSavedAsCopy": "Bu not başka bir cihazda değiştirildi, bu yüzden düzenlemeleriniz yeni bir not olarak kaydedildi.",
 	"@errorSavingNote": { "description": "Error saving note message" },
 
 	"notes": "Notlar",

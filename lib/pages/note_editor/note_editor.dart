@@ -18,6 +18,7 @@ import 'package:better_keep/dialogs/export_dialog.dart';
 import 'package:better_keep/dialogs/paste_dialog.dart';
 import 'package:better_keep/dialogs/share_note_dialog.dart';
 import 'package:better_keep/dialogs/snackbar.dart';
+import 'package:better_keep/models/note_attachment.dart';
 import 'package:better_keep/models/note_image.dart';
 import 'package:better_keep/models/rich_checklist.dart';
 import 'package:better_keep/models/sketch.dart';
@@ -38,6 +39,7 @@ import 'package:better_keep/services/checkbox_service.dart';
 import 'package:better_keep/services/due_reminder_presenter.dart';
 import 'package:better_keep/services/image_attachment_preparation_service.dart';
 import 'package:better_keep/services/monetization/monetization.dart';
+import 'package:better_keep/services/note_content_merge.dart';
 import 'package:better_keep/services/note_search_delta_composer.dart';
 import 'package:better_keep/services/note_search_service.dart';
 import 'package:better_keep/services/reminder_schedule_result_presenter.dart';
@@ -54,6 +56,7 @@ import 'package:better_keep/dialogs/color_picker.dart';
 import 'package:better_keep/dialogs/labels.dart';
 import 'package:better_keep/dialogs/lock_note_dialog.dart';
 import 'package:better_keep/dialogs/reminder.dart';
+import 'package:better_keep/models/base_model.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/reminder.dart';
 import 'package:better_keep/models/note_recording.dart';
@@ -182,6 +185,23 @@ class _NoteEditorState extends State<NoteEditor>
   // Compare editor snapshots with each other: opening a stored delta can
   // normalize it without the user editing anything.
   String? _savedEditorContent;
+  // The stored content this editor's text derives from. Saves write only over
+  // this revision; anything newer from another device is merged in first.
+  String? _baseStoredContent;
+  bool _savedAsCopy = false;
+  bool _savingAsCopy = false;
+
+  /// This editor's edits went, or are going, to a new note, because the note
+  /// became unreadable here, such as when locked elsewhere.
+  bool get _cannotEditAfterRecovery => _savedAsCopy || _savingAsCopy;
+
+  /// Nothing more can be written to this note: it is read-only or in the
+  /// trash, or its edits went to a new note after it was locked elsewhere.
+  bool get _cannotEdit =>
+      _cannotEditAfterRecovery || _note.readOnly || _note.trashed;
+  String? _baseStoredTitle;
+  bool _storedMergeQueued = false;
+  bool _storedMergeAdoptsMetadata = false;
   bool _checklistLayoutSyncScheduled = false;
   _ChecklistPopupGeometry? _checklistPopupGeometry;
   Duration _checklistPopupAutoHideRemaining = _checklistPopupAutoHideDuration;
@@ -321,7 +341,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   void _focusEditorAtEnd() {
-    if (_note.readOnly || _note.trashed || !_focusNode.canRequestFocus) return;
+    if (_cannotEdit || !_focusNode.canRequestFocus) return;
     final last = _controller.document
         .queryChild(_controller.document.length - 1)
         .node;
@@ -349,7 +369,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   void _focusDesktopLink(TapUpDetails details, Leaf leaf) {
-    if (_note.readOnly || _note.trashed || !_focusNode.canRequestFocus) return;
+    if (_cannotEdit || !_focusNode.canRequestFocus) return;
     final range = getLinkRange(leaf);
     final editorState = _editorKey.currentState;
     final tappedOffset = editorState == null
@@ -384,50 +404,12 @@ class _NoteEditorState extends State<NoteEditor>
     _titleFocusNode = FocusNode(canRequestFocus: true);
     _backgroundColor = _note.color;
 
-    // Parse content and extract title (H1) from Delta JSON
-    String initialTitle = _note.title ?? '';
-    List<dynamic> contentDeltaJson = [];
-
-    if (_note.content != null && _note.content!.isNotEmpty) {
-      final parsed = json.decode(_note.content!) as List<dynamic>;
-
-      // Find the H1 header newline operation
-      // Check for both '\n' (correct) and '\\n' (legacy corrupted format)
-      int h1Index = -1;
-      for (int i = 0; i < parsed.length; i++) {
-        final op = parsed[i] as Map<String, dynamic>;
-        final insert = op['insert'];
-        final attrs = op['attributes'] as Map<String, dynamic>?;
-        if ((insert == '\n' || insert == '\\n') && attrs?['header'] == 1) {
-          h1Index = i;
-          break;
-        }
-      }
-
-      if (h1Index >= 0) {
-        // Collect title text from operations before the H1 newline
-        final titleBuffer = StringBuffer();
-        for (int i = 0; i < h1Index; i++) {
-          final op = parsed[i] as Map<String, dynamic>;
-          final insert = op['insert'];
-          if (insert is String) {
-            titleBuffer.write(insert);
-          }
-        }
-        initialTitle = titleBuffer.toString();
-
-        // Content is everything after the H1 newline operation
-        contentDeltaJson = parsed.sublist(h1Index + 1);
-      } else {
-        // Older/imported notes may store the title separately.
-        contentDeltaJson = parsed;
-      }
-    }
-
-    // Create document from remaining content (or empty)
-    Document document = contentDeltaJson.isNotEmpty
-        ? documentFromJsonSafe(contentDeltaJson)
-        : Document();
+    final initial = NoteEditorContent.parse(
+      _note.content,
+      fallbackTitle: _note.title,
+    );
+    final initialTitle = initial.title;
+    final document = Document.fromJson(initial.body);
 
     // Register custom rules to handle heading reset on new lines before headings
     document.setCustomRules(customQuillRules);
@@ -435,7 +417,7 @@ class _NoteEditorState extends State<NoteEditor>
     _titleController = TextEditingController(text: initialTitle);
 
     _controller = NoteEditorController(
-      readOnly: _note.readOnly || _note.trashed,
+      readOnly: _cannotEdit,
       document: document,
       selection: TextSelection.collapsed(offset: document.length - 1),
     );
@@ -455,9 +437,15 @@ class _NoteEditorState extends State<NoteEditor>
 
     _savedEditorContent = _note.content;
     if (_note.id != null || widget.deleteIfUnchanged) {
-      final initial = _captureSaveSnapshot();
-      if (_note.id != null) _savedEditorContent = initial.content;
-      if (widget.deleteIfUnchanged) _initialPlainText = initial.plainText;
+      final initialSnapshot = _captureSaveSnapshot();
+      if (_note.id != null) {
+        _savedEditorContent = initialSnapshot.content;
+        _baseStoredContent = _note.content ?? '';
+        _baseStoredTitle = _note.title;
+      }
+      if (widget.deleteIfUnchanged) {
+        _initialPlainText = initialSnapshot.plainText;
+      }
     }
 
     _embedEditing.rootController = _controller;
@@ -494,6 +482,7 @@ class _NoteEditorState extends State<NoteEditor>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(_showOverdueReminderDialogIfNeeded());
+      _queueStoredMerge();
     });
   }
 
@@ -991,7 +980,7 @@ class _NoteEditorState extends State<NoteEditor>
   /// Closes the page that makes this note read-only, then edits the note where
   /// [tap] was, or else where it was last edited.
   void _editAgain([Offset? tap]) {
-    if (_note.readOnly || _note.trashed) return;
+    if (_cannotEdit) return;
     final body = _editorKey.currentState?.renderEditor;
     final hasBody = body != null && body.attached && body.hasSize;
     _resumeAt = (
@@ -1045,7 +1034,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   Future<void> _openFocusedChecklistEditor() async {
-    if (_hasPageBeside) return;
+    if (_hasPageBeside || _cannotEditAfterRecovery) return;
     _changeTimer?.cancel();
     _cancelChecklistPopupAutoHide();
     _isChecklistPopupPressed = false;
@@ -1056,7 +1045,7 @@ class _NoteEditorState extends State<NoteEditor>
       return;
     }
     _focusNode.unfocus();
-    if (!_note.readOnly && !_note.trashed && !await _enqueueSave()) return;
+    if (!_cannotEdit && !await _enqueueSave()) return;
     if (!mounted) return;
 
     final session = _checklistDeltaCodec.createEditSession(
@@ -1088,13 +1077,13 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   Future<void> _openChecklistCollectionEditor() async {
-    if (_hasPageBeside) return;
+    if (_hasPageBeside || _cannotEditAfterRecovery) return;
     _changeTimer?.cancel();
     _cancelChecklistPopupAutoHide();
     _isChecklistPopupPressed = false;
     final previousSelection = _controller.selection;
     _focusNode.unfocus();
-    if (!_note.readOnly && !_note.trashed && !await _enqueueSave()) return;
+    if (!_cannotEdit && !await _enqueueSave()) return;
     if (!mounted) return;
 
     final session = _checklistDeltaCodec.createCollectionEditSession(
@@ -1176,6 +1165,8 @@ class _NoteEditorState extends State<NoteEditor>
       result.title,
       documentFromJsonSafe(result.bodyDelta),
     ).content;
+    _baseStoredContent = result.content;
+    _baseStoredTitle = result.title;
     _checkboxService.invalidateCache();
     _updateChecklistProgress();
     _checklistPromptController.updateBlock(null);
@@ -1239,6 +1230,8 @@ class _NoteEditorState extends State<NoteEditor>
       result.title,
       documentFromJsonSafe(result.bodyDelta),
     ).content;
+    _baseStoredContent = result.content;
+    _baseStoredTitle = result.title;
     _checkboxService.invalidateCache();
     _updateChecklistProgress();
     _checklistPromptController.updateBlock(null);
@@ -1265,7 +1258,7 @@ class _NoteEditorState extends State<NoteEditor>
 
   void _openFind({bool showReplace = false}) {
     if (_findController.isOpen) {
-      if (showReplace && !_note.readOnly && !_note.trashed) {
+      if (showReplace && !_cannotEdit) {
         _findController.showReplace();
       } else {
         _findController.focusQuery();
@@ -1292,7 +1285,7 @@ class _NoteEditorState extends State<NoteEditor>
     _cancelChecklistPopupAutoHide();
     _checklistPromptController.updateBlock(null);
     _findController.open(anchorOffset: anchor, seed: seed);
-    if (showReplace && !_note.readOnly && !_note.trashed) {
+    if (showReplace && !_cannotEdit) {
       _findController.showReplace();
     }
   }
@@ -1371,7 +1364,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   Future<void> _replaceFindMatch({required bool replaceAll}) async {
-    if (_note.readOnly || _note.trashed || !_findController.canReplace) return;
+    if (_cannotEdit || !_findController.canReplace) return;
     final request = await _findController.buildReplacementRequest(
       replaceAll: replaceAll,
     );
@@ -1535,9 +1528,216 @@ class _NoteEditorState extends State<NoteEditor>
       _note.completed = event.note.completed;
       _note.reminder = event.note.reminder;
       _note.updatedAt = event.note.updatedAt;
+      if (event.origin == ModelChangeOrigin.remoteSync &&
+          event.event != 'deleted') {
+        _queueStoredMerge(adoptMetadata: true);
+      }
     }
     setState(() {});
   }
+
+  void _queueStoredMerge({bool adoptMetadata = false}) {
+    if (_isClosing || _note.id == null) return;
+    _storedMergeAdoptsMetadata |= adoptMetadata;
+    if (_storedMergeQueued) return;
+    _storedMergeQueued = true;
+    _saveTail = _saveTail.then((_) async {
+      _storedMergeQueued = false;
+      final adopt = _storedMergeAdoptsMetadata;
+      _storedMergeAdoptsMetadata = false;
+      try {
+        await _mergeStoredRevision(adoptMetadata: adopt);
+      } catch (error, stackTrace) {
+        AppLogger.error(
+          'Failed to merge a newer note revision',
+          error,
+          stackTrace,
+        );
+      }
+    });
+  }
+
+  /// Brings a revision stored by sync into the open editor, keeping every
+  /// local edit made since [_baseStoredContent]. Returns false when the stored
+  /// state cannot be read, so callers must not write over it blindly.
+  Future<bool> _mergeStoredRevision({bool adoptMetadata = false}) async {
+    if (!mounted || _note.id == null || _savedAsCopy) return false;
+    if (adoptMetadata) {
+      await _note.adoptStoredMetadata();
+      if (!mounted) return false;
+      _controller.readOnly = _cannotEdit;
+      if (_backgroundColor != _note.color) {
+        setState(() => _backgroundColor = _note.color);
+      }
+    }
+    final stored = await _note.readStoredEditorState();
+    if (stored == null || !mounted) return false;
+    if (stored.content == _baseStoredContent) return true;
+    final remote = NoteEditorContent.parse(
+      stored.content,
+      fallbackTitle: stored.title,
+    );
+    final local = NoteEditorContent(
+      _titleController.text,
+      _controller.document.toDelta().toJson(),
+    );
+    final base = NoteEditorContent.parse(
+      _baseStoredContent,
+      fallbackTitle: _baseStoredTitle,
+    );
+    final merged = mergeNoteEditorContent(
+      base: base,
+      local: local,
+      remote: remote,
+    );
+    final remoteSnapshot = _NoteEditorSaveSnapshot(
+      remote.title,
+      remote.encode(),
+    );
+    // The base moves only once the editor holds the merged text; a failed
+    // apply must leave saves guarded against the newer stored revision.
+    _applyMergedContent(merged);
+    _baseStoredContent = stored.content;
+    _baseStoredTitle = stored.title;
+    _savedEditorContent = remoteSnapshot.content;
+    _note
+      ..title = stored.title
+      ..content = stored.content
+      ..plainText = remoteSnapshot.plainText;
+    if (merged.encode() != remoteSnapshot.content) _scheduleAutosave();
+    return true;
+  }
+
+  /// A disposed editor cannot show a merge, but its last snapshot must still
+  /// be combined with the stored revision rather than discarded or written
+  /// over it.
+  Future<_NoteEditorSaveSnapshot?> _mergeSnapshotWithoutEditor(
+    _NoteEditorSaveSnapshot snapshot,
+  ) async {
+    await _note.adoptStoredMetadata();
+    final stored = await _note.readStoredEditorState();
+    if (stored == null) return null;
+    final remote = NoteEditorContent.parse(
+      stored.content,
+      fallbackTitle: stored.title,
+    );
+    final merged = mergeNoteEditorContent(
+      base: NoteEditorContent.parse(
+        snapshot.baseContent,
+        fallbackTitle: snapshot.baseTitle,
+      ),
+      local: NoteEditorContent.parse(snapshot.content),
+      remote: remote,
+    );
+    _baseStoredContent = stored.content;
+    _baseStoredTitle = stored.title;
+    return _NoteEditorSaveSnapshot(
+      merged.title,
+      merged.encode(),
+      baseContent: stored.content,
+      baseTitle: stored.title,
+    );
+  }
+
+  static Delta _withoutFinalNewline(Delta document) {
+    final ops = document.toList();
+    final last = ops.removeLast();
+    final text = last.data as String;
+    final trimmed = Delta();
+    for (final op in ops) {
+      trimmed.push(op);
+    }
+    if (text.length > 1) {
+      trimmed.insert(text.substring(0, text.length - 1), last.attributes);
+    }
+    return trimmed;
+  }
+
+  // Quill rejects inserts after a document's final newline, so the change is
+  // computed without it and its block attributes are carried separately.
+  static Delta _documentChange(Delta current, Delta target) {
+    final change = _withoutFinalNewline(current)
+        .diff(_withoutFinalNewline(target));
+    final attributes = Delta.diffAttributes(
+      current.last.attributes,
+      target.last.attributes,
+    );
+    if (attributes == null || attributes.isEmpty) return change;
+    return change.compose(
+      Delta()
+        ..retain(_textLength(target) - 1)
+        ..retain(1, attributes),
+    );
+  }
+
+  void _applyMergedContent(NoteEditorContent merged) {
+    final target = Delta.fromJson(merged.body);
+    final change = _documentChange(_controller.document.toDelta(), target);
+    if (change.isNotEmpty) {
+      final selection = _controller.selection;
+      final limit = _textLength(target) - 1;
+      int moved(int offset) =>
+          change.transformPosition(offset).clamp(0, limit < 0 ? 0 : limit);
+      final nextSelection = selection.copyWith(
+        baseOffset: moved(selection.baseOffset),
+        extentOffset: moved(selection.extentOffset),
+      );
+      // Another device's text is not this user's to undo: it stays out of the
+      // history, which is rebased over it, and it does not move focus.
+      final history = _controller.document.history;
+      final previousIgnoreFocus = _controller.ignoreFocusOnTextChange;
+      _controller.ignoreFocusOnTextChange = true;
+      try {
+        history.ignoreChange = true;
+        try {
+          _controller.compose(change, nextSelection, ChangeSource.remote);
+        } finally {
+          history.ignoreChange = false;
+        }
+        history.transform(change);
+      } catch (error, stackTrace) {
+        AppLogger.error('Replacing the editor document', error, stackTrace);
+        final previousChanges = _changesSubscription;
+        _changesSubscription = null;
+        unawaited(previousChanges?.cancel());
+        final document = Document.fromDelta(target)
+          ..setCustomRules(customQuillRules);
+        document.history.stack = history.stack;
+        document.history.transform(change);
+        _controller.document = document;
+        _controller.updateSelection(nextSelection, ChangeSource.remote);
+        _changesSubscription = _controller.changes.listen(
+          _controllerChangesListener,
+        );
+      } finally {
+        _controller.ignoreFocusOnTextChange = previousIgnoreFocus;
+      }
+      final shown = _controller.document.toDelta();
+      if (!_sameDelta(shown, target)) {
+        throw StateError('The merged note could not be shown in the editor');
+      }
+      _invalidateFindForDocumentChange();
+      _checkboxService.invalidateCache();
+      _updateChecklistProgress();
+    }
+    if (_titleController.text != merged.title) {
+      final cursor = _titleController.selection.baseOffset;
+      _titleController.value = TextEditingValue(
+        text: merged.title,
+        selection: TextSelection.collapsed(
+          offset: cursor < 0
+              ? merged.title.length
+              : cursor.clamp(0, merged.title.length),
+        ),
+      );
+    }
+    if (mounted) setState(() {});
+  }
+
+  static bool _sameDelta(Delta a, Delta b) => a.diff(b).isEmpty;
+
+  static int _textLength(Delta document) =>
+      document.toList().fold(0, (length, op) => length + (op.length ?? 0));
 
   Future<void> _showOverdueReminderDialogIfNeeded() async {
     if (!mounted || !_note.hasReminderExpired) return;
@@ -1819,8 +2019,7 @@ class _NoteEditorState extends State<NoteEditor>
     final wideAppBar =
         MediaQuery.sizeOf(context).width >= bigScreenWidthThreshold;
     final interceptDesktopLinkTaps =
-        !_note.readOnly &&
-        !_note.trashed &&
+        !_cannotEdit &&
         (switch (Theme.of(context).platform) {
           TargetPlatform.linux ||
           TargetPlatform.macOS ||
@@ -1855,10 +2054,7 @@ class _NoteEditorState extends State<NoteEditor>
           children: [
             Scaffold(
               floatingActionButton:
-                  _showAttachmentFab &&
-                      !_note.readOnly &&
-                      !_note.trashed &&
-                      !_hasPageBeside
+                  _showAttachmentFab && !_cannotEdit && !_hasPageBeside
                   ? BubbleMenu(
                       fabIcon: Icons.attach_file,
                       fabSize: 56,
@@ -1895,7 +2091,7 @@ class _NoteEditorState extends State<NoteEditor>
                           foregroundColor: foregroundColor,
                           leading: const SizedBox.shrink(),
                           actions: [
-                            if (!_note.readOnly && !_note.trashed)
+                            if (!_cannotEdit)
                               IconButton(
                                 key: const ValueKey('note_editor_edit_again'),
                                 color: foregroundColor,
@@ -2025,7 +2221,7 @@ class _NoteEditorState extends State<NoteEditor>
                         ignoring: _isReference,
                         child: NoteFindBar(
                           controller: _findController,
-                          canEdit: !_note.readOnly && !_note.trashed,
+                          canEdit: !_cannotEdit,
                           backgroundColor: backgroundColor,
                           foregroundColor: foregroundColor,
                           onClose: _closeFind,
@@ -2040,7 +2236,7 @@ class _NoteEditorState extends State<NoteEditor>
                       child: _NoteEditorScrollSurface(
                         key: const ValueKey('note_editor_scroll_surface'),
                         controller: _quillScrollController,
-                        onTap: _note.readOnly || _note.trashed
+                        onTap: _cannotEdit
                             ? null
                             : (position) => _isReference
                                   ? _editAgain(position)
@@ -2054,6 +2250,7 @@ class _NoteEditorState extends State<NoteEditor>
                                 ignoring: _hasPageBeside,
                                 child: NoteAttachmentsCarousel(
                                   note: _note,
+                                  editable: !_cannotEditAfterRecovery,
                                   onPop: () => setState(() {}),
                                   scrollController: _carouselScrollController,
                                 ),
@@ -2081,9 +2278,8 @@ class _NoteEditorState extends State<NoteEditor>
                                     focusNode: _titleFocusNode,
                                     autofocus:
                                         widget.autoFocus ||
-                                        (!_note.readOnly &&
-                                            _note.content == ''),
-                                    readOnly: _note.readOnly || _note.trashed,
+                                        (!_cannotEdit && _note.content == ''),
+                                    readOnly: _cannotEdit,
                                     maxLines: null,
                                     keyboardType: TextInputType.text,
                                     textInputAction: TextInputAction.next,
@@ -2176,7 +2372,9 @@ class _NoteEditorState extends State<NoteEditor>
                                                 _controller,
                                                 details.globalPosition,
                                               ),
-                                          checkBoxReadOnly: _note.trashed,
+                                          checkBoxReadOnly:
+                                              _note.trashed ||
+                                              _cannotEditAfterRecovery,
                                           scrollable: false,
                                           padding: EdgeInsets.only(
                                             top: 0,
@@ -2187,8 +2385,7 @@ class _NoteEditorState extends State<NoteEditor>
                                           readOnlyMouseCursor:
                                               SystemMouseCursors.alias,
                                           showCursor:
-                                              !_note.readOnly &&
-                                              !_note.trashed &&
+                                              !_cannotEdit &&
                                               _embedEditing.controller == null,
                                           enableInteractiveSelection: true,
                                           enableSelectionToolbar:
@@ -2280,18 +2477,26 @@ class _NoteEditorState extends State<NoteEditor>
                                   noteSessionUnlocked: _note.unlocked,
                                   passwordProtectedDecoder:
                                       _note.decryptAttachmentForSession,
-                                  onDelete: () async {
-                                    _removeAudioTagsForIndex(index);
-                                    await _note.removeRecording(recording.src);
-                                    _audioPlayerKeys.remove(recording.src);
-                                    setState(() {});
-                                  },
-                                  onUpdate: (updatedRecording) async {
-                                    await _note.updateRecording(
-                                      updatedRecording,
-                                    );
-                                    setState(() {});
-                                  },
+                                  onDelete: _cannotEditAfterRecovery
+                                      ? null
+                                      : () async {
+                                          _removeAudioTagsForIndex(index);
+                                          await _note.removeRecording(
+                                            recording.src,
+                                          );
+                                          _audioPlayerKeys.remove(
+                                            recording.src,
+                                          );
+                                          setState(() {});
+                                        },
+                                  onUpdate: _cannotEditAfterRecovery
+                                      ? null
+                                      : (updatedRecording) async {
+                                          await _note.updateRecording(
+                                            updatedRecording,
+                                          );
+                                          setState(() {});
+                                        },
                                 );
                               }),
                             ],
@@ -2299,9 +2504,9 @@ class _NoteEditorState extends State<NoteEditor>
                         ),
                       ),
                     ),
-                    if (!_note.trashed && !_note.readOnly && !_isReference)
+                    if (!_cannotEdit && !_isReference)
                       _buildLinkPreview(backgroundColor, foregroundColor),
-                    if (!_note.trashed && !_note.readOnly && !_isReference)
+                    if (!_cannotEdit && !_isReference)
                       AnimatedSize(
                         duration: const Duration(milliseconds: 250),
                         curve: Curves.easeOutCubic,
@@ -2535,7 +2740,7 @@ class _NoteEditorState extends State<NoteEditor>
         focusNode: focusNode,
         showDocumentEmbeds: true,
         historyBinding: NoteEditorHistoryBinding.quill(_controller),
-        readOnly: _note.readOnly,
+        readOnly: _cannotEdit,
         parentColor: _note.color,
         scrollController: _toolbarScrollController,
         note: _note,
@@ -2557,8 +2762,10 @@ class _NoteEditorState extends State<NoteEditor>
     });
   }
 
-  _NoteEditorSaveSnapshot _captureSaveSnapshot() =>
-      _editorSnapshot(_titleController.text, _controller.document);
+  _NoteEditorSaveSnapshot _captureSaveSnapshot() => _editorSnapshot(
+    _titleController.text,
+    _controller.document,
+  ).derivedFrom(_baseStoredContent, _baseStoredTitle);
 
   _NoteEditorSaveSnapshot _editorSnapshot(String title, Document document) {
     final contentDelta = document.toDelta().toJson();
@@ -2708,7 +2915,78 @@ class _NoteEditorState extends State<NoteEditor>
     }
   }
 
+  /// Keeps edits to a note this device can no longer read, such as one
+  /// another device locked, as a new note. The editor then stops editing the
+  /// original, so later saves do not make further copies.
+  Future<bool> _saveAsCopy(_NoteEditorSaveSnapshot snapshot) async {
+    if (_note.locked) return false;
+    // Nothing typed from here on could reach the copy, so stop editing before
+    // the first await and save what the editor holds now.
+    _savingAsCopy = true;
+    if (mounted) {
+      setState(() => _controller.readOnly = true);
+      snapshot = _captureSaveSnapshot();
+    }
+    final originals = _note.attachments;
+    List<NoteAttachment> attachments = const [];
+    Note? copy;
+    var saved = false;
+    try {
+      attachments = await NoteEditorActionService.copyAttachments(originals);
+      copy = Note(
+        title: snapshot.title,
+        content: snapshot.content,
+        labels: _note.labels,
+        color: _note.color,
+        attachments: attachments,
+      );
+      saved = await copy.save() >= 0;
+    } catch (error, stackTrace) {
+      AppLogger.error('Saving edits as a new note', error, stackTrace);
+    }
+    // A failure reported after the copy was stored still recovered the edits,
+    // and a copy that may be stored keeps its files.
+    final stored = saved ? true : await _isStored(copy);
+    _savingAsCopy = false;
+    if (stored != true) {
+      if (stored == false) {
+        await NoteEditorActionService.discardCopiedFiles(
+          originals,
+          attachments,
+        );
+      }
+      if (mounted) setState(() => _controller.readOnly = _cannotEdit);
+      return false;
+    }
+    _savedAsCopy = true;
+    _savedEditorContent = snapshot.content;
+    snackbar(currentAppLocalizations().noteEditsSavedAsCopy, Colors.orange);
+    if (mounted) setState(() => _controller.readOnly = true);
+    return true;
+  }
+
+  /// Whether [note] has a stored row, or null when that cannot be read. Found
+  /// by its sync identity, which a save assigns before writing and keeps when
+  /// it reports a failure, unlike the local id.
+  static Future<bool?> _isStored(Note? note) async {
+    final identity = note?.syncId;
+    if (identity == null || identity.isEmpty) return false;
+    try {
+      final rows = await AppState.db.query(
+        Note.model,
+        columns: ['id'],
+        where: 'sync_id = ?',
+        whereArgs: [identity],
+        limit: 1,
+      );
+      return rows.isNotEmpty;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> _persistSnapshot(_NoteEditorSaveSnapshot snapshot) async {
+    if (_savedAsCopy) return true;
     if (widget.deleteIfUnchanged && _initialPlainText != null) {
       if (snapshot.plainText == _initialPlainText &&
           _note.attachments.isEmpty) {
@@ -2731,15 +3009,52 @@ class _NoteEditorState extends State<NoteEditor>
     }
 
     try {
-      final saved =
-          await _note.saveEditorSnapshot(
-            title: snapshot.title,
-            content: snapshot.content,
-            plainText: snapshot.plainText,
-          ) >=
-          0;
-      if (saved) _savedEditorContent = snapshot.content;
-      return saved;
+      var current = snapshot;
+      for (var attempt = 0; ; attempt++) {
+        try {
+          final saved =
+              await _note.saveEditorSnapshot(
+                title: current.title,
+                content: current.content,
+                plainText: current.plainText,
+                expectedStoredContent: current.baseContent,
+              ) >=
+              0;
+          if (saved) {
+            _savedEditorContent = current.content;
+            _baseStoredContent = current.content;
+            _baseStoredTitle = current.title;
+          }
+          return saved;
+        } on NoteEditorBaseChanged {
+          // Another device's revision landed after this editor last read the
+          // note. Merge it into the editor, then save the combined text.
+          if (attempt >= 4) {
+            AppLogger.log('Note ${_note.id} kept unsaved: merge unavailable');
+            if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
+            return false;
+          }
+          if (mounted && await _mergeStoredRevision(adoptMetadata: true)) {
+            current = _captureSaveSnapshot();
+            if (_savedEditorContent == current.content) return true;
+            continue;
+          }
+          if (!mounted) {
+            final merged = await _mergeSnapshotWithoutEditor(current);
+            if (merged != null) {
+              current = merged;
+              continue;
+            }
+          }
+          if (await _note.readStoredEditorState() == null &&
+              await _saveAsCopy(current)) {
+            return true;
+          }
+          AppLogger.log('Note ${_note.id} kept unsaved: merge unavailable');
+          if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
+          return false;
+        }
+      }
     } catch (error, stackTrace) {
       AppLogger.error('Error saving note', error, stackTrace);
       if (mounted) {
@@ -2811,8 +3126,7 @@ class _NoteEditorState extends State<NoteEditor>
     );
     if (restoreEditorFocus && mounted) _focusNode.requestFocus();
     if (color == null || !mounted) return;
-    _note.color = color;
-    await _note.save();
+    await _note.updateMetadata((note) => note.color = color);
     if (!mounted) return;
     setState(() => _backgroundColor = color);
   }
@@ -2837,8 +3151,8 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   void _togglePinned() {
-    _note.pinned = !_note.pinned;
-    unawaited(_note.save());
+    final pinned = !_note.pinned;
+    unawaited(_note.updateMetadata((note) => note.pinned = pinned));
     setState(() {});
   }
 
@@ -2849,8 +3163,8 @@ class _NoteEditorState extends State<NoteEditor>
       initiallySelected: _note.labels?.split(',') ?? const [],
     );
     if (selectedLabels == null || !mounted) return;
-    _note.labels = selectedLabels.join(',');
-    await _note.save();
+    final joined = selectedLabels.join(',');
+    await _note.updateMetadata((note) => note.labels = joined);
     if (mounted) setState(() {});
   }
 
@@ -3160,6 +3474,7 @@ class _NoteEditorState extends State<NoteEditor>
 
     // Skip checkbox processing if we're applying checkbox cascade/bubble changes
     if (_isApplyingCheckboxChanges) return;
+    if (event.source == ChangeSource.remote) return;
 
     // Handle nested checkbox cascade/bubble logic
     // Fire-and-forget with error handling
@@ -3392,8 +3707,12 @@ class _NoteEditorState extends State<NoteEditor>
       note: _note,
       lockBusy: _isLockQueued || _isLockRemovalQueued,
       onArchivedChanged: (value) => unawaited(_setArchived(value)),
-      onReadOnlyChanged: (value) => unawaited(_setReadOnly(value)),
-      onLockedChanged: (value) => unawaited(_setLocked(value)),
+      onReadOnlyChanged: _cannotEditAfterRecovery
+          ? null
+          : (value) => unawaited(_setReadOnly(value)),
+      onLockedChanged: _cannotEditAfterRecovery
+          ? null
+          : (value) => unawaited(_setLocked(value)),
       onSaveAs: () => showExportOptions(context, _note, _controller),
       onCopyAs: () => showCopyOptions(context, _note, _controller),
       onPasteAs: () => unawaited(_handlePasteAs(context)),
@@ -3415,20 +3734,20 @@ class _NoteEditorState extends State<NoteEditor>
 
   Future<void> _setArchived(bool value) async {
     if (!await _enqueueSave()) return;
-    _note.archived = value;
-    await _note.save();
+    await _note.updateMetadata((note) => note.archived = value);
     if (mounted) setState(() {});
   }
 
   Future<void> _setReadOnly(bool value) async {
-    if (!await _enqueueSave()) return;
-    _note.readOnly = value;
-    _controller.readOnly = value;
-    await _note.save();
+    if (_cannotEditAfterRecovery || !await _enqueueSave()) return;
+    if (_cannotEditAfterRecovery) return;
+    await _note.updateMetadata((note) => note.readOnly = value);
+    _controller.readOnly = _cannotEdit;
     if (mounted) setState(() {});
   }
 
   Future<void> _setLocked(bool value) async {
+    if (_cannotEditAfterRecovery) return;
     if (value) {
       final lockedNotes = await Note.get(NoteType.locked);
       if (!mounted) return;
@@ -3587,7 +3906,24 @@ class _NoteEditorMetadata extends StatelessWidget {
 class _NoteEditorSaveSnapshot {
   final String title;
   final String content;
-  _NoteEditorSaveSnapshot(this.title, this.content);
+  final String? baseContent;
+  final String? baseTitle;
+  _NoteEditorSaveSnapshot(
+    this.title,
+    this.content, {
+    this.baseContent,
+    this.baseTitle,
+  });
+
+  /// The stored revision this text was edited from, recorded at capture so a
+  /// snapshot queued behind a merge cannot pass the newer base's check.
+  _NoteEditorSaveSnapshot derivedFrom(String? content, String? title) =>
+      _NoteEditorSaveSnapshot(
+        this.title,
+        this.content,
+        baseContent: content,
+        baseTitle: title,
+      );
 
   // Most snapshots are compared only. Decode the captured value on demand
   // so deferred saves always derive text from the same immutable revision.
