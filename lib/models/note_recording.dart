@@ -19,7 +19,6 @@ class NoteRecording {
     this.transcript,
   });
 
-  /// Takes every field of [other], keeping this object for those holding it.
   void assignFrom(NoteRecording other) {
     length = other.length;
     src = other.src;

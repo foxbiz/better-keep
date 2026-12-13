@@ -1,10 +1,10 @@
 import 'dart:math';
 
 import 'package:better_keep/models/app_progress.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
-import '../note_sync_base.dart';
 import 'sync_revision.dart';
 
 /// Local revisions are captured by SQLite triggers, including writes from
@@ -125,12 +125,6 @@ class SyncMutationJournal {
 
   static const _triggerOperations = ['insert', 'update', 'delete', 'identity'];
 
-  /// Locking or unlocking a note once wrote its row without its sync identity,
-  /// which journaled the identity as deleted. Restores each such identity,
-  /// unless another note holds it, so the note is published again under the
-  /// identity other devices know. Notes that never had one are left alone, and
-  /// so is a deletion journaled before the note was created, which belongs to
-  /// an earlier note that had the same local id.
   static Future<int> restoreLostNoteIdentities(DatabaseExecutor db) async {
     if (!await _hasTable(db, table) ||
         !await _hasColumns(db, 'note', const ['id', 'sync_id', 'created_at'])) {
@@ -153,12 +147,18 @@ class SyncMutationJournal {
       WHERE n.sync_id IS NULL OR n.sync_id = ?""",
       [''],
     );
+    final queueUploads =
+        lost.isNotEmpty &&
+        tracked &&
+        await _hasColumns(db, 'sync_track', const [
+          'action',
+          'status',
+          'updated_at',
+        ]);
     var restored = 0;
     for (final row in lost) {
       final String? identity;
       if (row['journaled'] case final String journaled) {
-        // The lost identity was journaled as deleted after this note existed.
-        // A deletion from before it belongs to an earlier note with this id.
         final created = DateTime.tryParse(row['created_at']?.toString() ?? '');
         final deletedAt = row['modified_at_micros'];
         identity =
@@ -180,12 +180,38 @@ class SyncMutationJournal {
         limit: 1,
       );
       if (taken.isNotEmpty) continue;
-      restored += await db.update(
+      if (queueUploads) {
+        final conflicts = await db.rawQuery(
+          "SELECT 1 FROM sync_track WHERE (local_id = ? AND remote_id IS NOT NULL "
+          "AND remote_id != '' AND remote_id != ?) OR (remote_id = ? AND local_id != ?) LIMIT 1",
+          [row['id'], identity, identity, row['id']],
+        );
+        if (conflicts.isNotEmpty) continue;
+      }
+      final changed = await db.update(
         'note',
         {'sync_id': identity},
         where: "id = ? AND (sync_id IS NULL OR sync_id = '')",
         whereArgs: [row['id']],
       );
+      restored += changed;
+      if (changed > 0 && queueUploads) {
+        final track = {
+          'remote_id': identity,
+          'action': 'upload',
+          'status': 'pending',
+          'updated_at': DateTime.now().toIso8601String(),
+        };
+        if (await db.update(
+              'sync_track',
+              track,
+              where: 'local_id = ?',
+              whereArgs: [row['id']],
+            ) ==
+            0) {
+          await db.insert('sync_track', {...track, 'local_id': row['id']});
+        }
+      }
     }
     return restored;
   }

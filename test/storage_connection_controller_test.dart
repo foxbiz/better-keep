@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:better_keep/services/external_sync/storage_authorization.dart';
 import 'package:better_keep/services/external_sync/storage_connection_controller.dart';
 import 'package:better_keep/services/external_sync/storage_credential_broker.dart';
 import 'package:better_keep/services/external_sync/sync_cipher.dart';
@@ -1172,43 +1173,143 @@ void main() {
     },
   );
 
-  test('a new remote grant clears the previous connection error', () async {
+  test(
+    'a dismissed consent keeps the Drive reconnect warning until a new grant',
+    () async {
+      await controller.prepareOAuth('google_drive');
+      await controller.authorizeOAuth('google_drive');
+      final original = Map<String, dynamic>.of(server['google_drive']!);
+      final base = invoke;
+      invoke = (name, data) async {
+        if (name == 'setStorageConnectionEnabled') {
+          throw FirebaseFunctionsException(
+            code: 'permission-denied',
+            message: 'Grant revoked',
+          );
+        }
+        return base(name, data);
+      };
+      await expectLater(
+        controller.setEnabled('google_drive', true),
+        throwsA(isA<SyncProviderFailure>()),
+      );
+      invoke = base;
+      authorization.consent = () async =>
+          throw const StorageAuthorizationCancelled();
+      await controller.prepareOAuth('google_drive');
+      expect(await controller.authorizeOAuth('google_drive'), isFalse);
+      expect(controller.authorizationError('google_drive'), isNull);
+      expect(controller.connections['google_drive']!.isReady, isTrue);
+      metadata.add({
+        'google_drive': {...original, 'updatedAt': 10},
+      });
+      expect(
+        controller.errors['google_drive'],
+        SyncProviderFailureKind.reconnectRequired,
+      );
+      await controller.prepareOAuth('google_drive');
+      metadata.add({
+        'google_drive': await connection('google_drive', generation: 2),
+      });
+      await controller.cancelOAuth('google_drive');
+      expect(controller.errors['google_drive'], isNull);
+      expect(controller.connections['google_drive']!.generation, 2);
+    },
+  );
+
+  test('a failed consent attempt does not mark a working grant', () async {
+    var time = DateTime(2026);
+    controller.dispose();
+    controller = create(now: () => time);
     await controller.prepareOAuth('google_drive');
     await controller.authorizeOAuth('google_drive');
-    final original = Map<String, dynamic>.of(server['google_drive']!);
-    authorization.consent = () async => throw const SyncProviderFailure(
+    await controller.prepareOAuth('google_drive');
+    time = time.add(const Duration(minutes: 11));
+    await expectLater(
+      controller.authorizeOAuth('google_drive'),
+      throwsA(isA<SyncProviderFailure>()),
+    );
+    expect(
+      controller.authorizationError('google_drive'),
       SyncProviderFailureKind.reconnectRequired,
     );
+    expect(controller.errors['google_drive'], isNull);
+    authorization.consent = () async =>
+        throw const StorageAuthorizationCancelled();
+    await controller.prepareOAuth('google_drive');
+    expect(await controller.authorizeOAuth('google_drive'), isFalse);
+    expect(controller.errors['google_drive'], isNull);
+
+    authorization.consent = () async => {...grant(), 'accountId': 'other'};
     await controller.prepareOAuth('google_drive');
     await expectLater(
       controller.authorizeOAuth('google_drive'),
       throwsA(isA<SyncProviderFailure>()),
     );
-    metadata.add({
-      'google_drive': {...original, 'updatedAt': 10},
-    });
+    expect(controller.errors['google_drive'], isNull);
     expect(
-      controller.errors['google_drive'],
+      controller.authorizationError('google_drive'),
       SyncProviderFailureKind.reconnectRequired,
     );
-    metadata.add({
-      'google_drive': await connection('google_drive', generation: 2),
-    });
+    authorization.consent = () async =>
+        throw const StorageAuthorizationCancelled();
+    await controller.prepareOAuth('google_drive');
+    expect(await controller.authorizeOAuth('google_drive'), isFalse);
     expect(controller.errors['google_drive'], isNull);
-    expect(controller.connections['google_drive']!.generation, 2);
+    expect(controller.connections['google_drive']!.isReady, isTrue);
   });
+
+  test(
+    'a failed disconnect retry preserves reconnect until an action succeeds',
+    () async {
+      await controller.prepareOAuth('google_drive');
+      await controller.authorizeOAuth('google_drive');
+      final base = invoke;
+      var attempts = 0;
+      invoke = (name, data) async {
+        if (name == 'beginStorageDisconnect') {
+          if (++attempts == 2) throw TimeoutException('offline');
+          throw FirebaseFunctionsException(
+            code: 'permission-denied',
+            message: 'Grant revoked',
+          );
+        }
+        return base(name, data);
+      };
+      for (final kind in [
+        SyncProviderFailureKind.reconnectRequired,
+        SyncProviderFailureKind.unavailable,
+      ]) {
+        await expectLater(
+          controller.disconnect('google_drive'),
+          throwsA(
+            isA<SyncProviderFailure>().having((e) => e.kind, 'kind', kind),
+          ),
+        );
+        expect(
+          controller.errors['google_drive'],
+          SyncProviderFailureKind.reconnectRequired,
+        );
+      }
+      await controller.setEnabled('google_drive', true);
+      expect(controller.errors['google_drive'], isNull);
+    },
+  );
 
   test(
     'Google authorization cannot replace a connection changed during consent',
     () async {
       await controller.prepareOAuth('google_drive');
       server['google_drive'] = await connection('google_drive', generation: 2);
+      metadata.add(server);
       await expectLater(
         controller.authorizeOAuth('google_drive'),
         throwsA(isA<SyncProviderFailure>()),
       );
       expect(calls, isNot(contains('registerEncryptedStorageConnection')));
       expect(server['google_drive']!['generation'], 2);
+      expect(controller.connections['google_drive']!.generation, 2);
+      expect(controller.errors['google_drive'], isNull);
     },
   );
 
@@ -1233,6 +1334,25 @@ void main() {
     expect(controller.adapters.single.connectionId, 'google_drive:1');
     expect(server['google_drive']!['accountLabel'], '');
   });
+  test(
+    'closing the Drive tab clears consent without an error and allows retry',
+    () async {
+      authorization.consent = () async =>
+          throw const StorageAuthorizationCancelled();
+      await controller.prepareOAuth('google_drive');
+      expect(await controller.authorizeOAuth('google_drive'), isFalse);
+      expect(controller.actions, isEmpty);
+      expect(controller.errors, isEmpty);
+      expect(controller.canCancelOAuth('google_drive'), isFalse);
+      expect(calls, isEmpty);
+
+      authorization.consent = () async => grant();
+      await controller.prepareOAuth('google_drive');
+      expect(await controller.authorizeOAuth('google_drive'), isTrue);
+      expect(controller.connections['google_drive']!.isReady, isTrue);
+    },
+  );
+
   test('cancelling consent never registers a late grant', () async {
     final grantReady = Completer<Map<String, dynamic>>();
     authorization.consent = () => grantReady.future;
@@ -1241,7 +1361,7 @@ void main() {
     await pumpEventQueue();
     expect(await controller.cancelOAuth('dropbox'), true);
     grantReady.complete(grant());
-    await pending;
+    expect(await pending, isFalse);
     expect(calls, isEmpty);
     expect(controller.connections, isEmpty);
   });

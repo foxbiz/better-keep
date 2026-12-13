@@ -1,12 +1,12 @@
 import 'dart:typed_data';
 
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:crypto/crypto.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../../models/app_progress.dart';
 import '../async_keyed_serializer.dart';
 import '../bounded_async.dart';
-import '../note_sync_base.dart';
 import '../note_sync_batch.dart';
 import 'sync_cancellation.dart';
 import 'sync_limits.dart';
@@ -39,8 +39,6 @@ abstract interface class SmallSyncReplicaContent {
 /// Content implementations may prepare files/decryption outside the SQLite
 /// transaction. The returned action must still check the local change journal.
 abstract interface class PreparingSyncReplicaContent {
-  /// With [conflict], the revision is applied even though a newer local edit
-  /// exists, and the local edit is merged into it as a new edit.
   Future<PreparedSyncApplication> prepare(
     SyncRevision revision, {
     NoteSyncConflict? conflict,
@@ -247,7 +245,6 @@ class SyncReplicaEngine {
     // This also resolves local edits materialized during the download.
     await _applyInbox(adapter);
     if (downloadOnly) return;
-    // Concurrent edits merged above are new local edits to publish now.
     await preparing?.captureLocalChanges();
     _guard();
     final count = await store.pendingNoteCount(adapter.connectionId);
@@ -575,6 +572,17 @@ class SyncReplicaEngine {
                 await content.apply(txn, revision);
               }
               applied = true;
+            } else if ((await store.current(
+                  txn,
+                  revision.kind,
+                  revision.entityId,
+                ))?.revisionId ==
+                revision.revisionId) {
+              await NoteSyncBase.published(
+                txn,
+                revision,
+                parentRevisionId: revision.parentRevisionId,
+              );
             }
             await store.acknowledge(txn, adapter.connectionId, revision);
             await store.removeIncoming(txn, adapter.connectionId, revision);
@@ -604,8 +612,6 @@ class SyncReplicaEngine {
     settle();
   }
 
-  /// Whether [revisionId] reaches [ancestorId] through revisions of the same
-  /// entity that are staged but not applied yet.
   Future<bool> _descendsFrom(
     SyncProviderAdapter adapter,
     SyncRevision incoming,

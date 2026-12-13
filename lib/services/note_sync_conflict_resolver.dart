@@ -4,6 +4,9 @@ import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/note_attachment.dart';
 import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/services/encrypted_file_storage.dart';
+import 'package:better_keep/services/external_sync/portable_sync_codec.dart';
+import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
+import 'package:better_keep/services/external_sync/sync_version.dart';
 import 'package:better_keep/services/note_content_merge.dart';
 import 'package:better_keep/services/note_sync_base.dart';
 import 'package:better_keep/services/sync_track_store.dart';
@@ -13,18 +16,7 @@ import 'package:better_keep/utils/quill_config.dart';
 import 'package:crypto/crypto.dart';
 import 'package:sqflite/sqflite.dart';
 
-import 'external_sync/portable_sync_codec.dart';
-import 'external_sync/sync_version.dart';
-import 'external_sync/sync_mutation_journal.dart';
-
-/// Writes the result of a [NoteSyncConflict] as a new local edit on top of
-/// the incoming revision, inside the transaction that applied it, so the
-/// merged note is published and wins on every replica.
 class NoteSyncConflictResolver {
-  /// Call after the incoming revision has been written and recorded as
-  /// received. [localRow] is the stored note before that write, or null when
-  /// the local edit was a deletion. Returns the note when a new edit was
-  /// written.
   static Future<Note?> resolve(
     Transaction txn, {
     required NoteSyncConflict conflict,
@@ -83,8 +75,6 @@ class NoteSyncConflictResolver {
     return merged.note;
   }
 
-  /// Restores the local note over an incoming deletion or an unmergeable
-  /// revision, as a new edit so that it is published again.
   static Future<Note> keepLocal(
     Transaction txn, {
     required Map<String, Object?> localRow,
@@ -145,8 +135,6 @@ class NoteSyncConflictResolver {
   static bool _locked(Map<String, Object?> row) =>
       row['locked'] == 1 || row['locked'] == true;
 
-  /// The stored row combining both edits, [incoming] itself when the local
-  /// edit adds nothing, or null when the note cannot be merged as text.
   static Future<({Map<String, Object?> row, Note note})?> mergeRows({
     required Map<String, Object?>? ancestor,
     required Map<String, Object?> local,
@@ -183,8 +171,6 @@ class NoteSyncConflictResolver {
     }
 
     final content = _mergeContent(a, l, r);
-    // Moving to Trash also clears pin/archive and enables read-only. Those
-    // derived changes must not override the edit that survives the conflict.
     final survivor = l.trashed == r.trashed ? null : (l.trashed ? r : l);
     final pinned = survivor?.pinned ?? pick<bool>((n) => n.pinned);
     final color = pick((n) => n.color, (c) => c.toARGB32().toString());
@@ -317,15 +303,12 @@ class NoteSyncConflictResolver {
     return result.join(',');
   }
 
-  /// The same attachment on every device: its id, or the fields stored alike
-  /// everywhere, since each device keeps media at its own local paths.
   static String _attachmentKey(NoteAttachment attachment) {
     final value = attachment.toJson();
     if (value['id'] case final String id) return 'id:$id';
     return _attachmentContent(attachment);
   }
 
-  /// What every device stores alike for [attachment], without file paths.
   static String _attachmentContent(NoteAttachment attachment) {
     final value = attachment.toJson();
     final type = value['type'] as String;
@@ -334,26 +317,41 @@ class NoteSyncConflictResolver {
       type,
       for (final field
           in PortableSyncCodec.portableAttachmentFields[type] ?? const [])
-        data[field],
+        if (!_derivedAttachmentFields.contains(field)) data[field],
     ]);
   }
 
-  /// Merges attachment lists as sets of identities, and each attachment both
-  /// sides hold against its ancestor: a change on one side is kept, a removal
-  /// on one side holds unless the other side changed the attachment, and
-  /// when both changed it the incoming version is kept. An attachment changed
-  /// when its portable fields or the contents of its files differ, because a
-  /// stored content hash can predate an edit. Files are read only when this
-  /// device changed or removed the attachment, since only then can the
-  /// incoming version's files decide the result.
+  static List<String> _attachmentKeys(List<NoteAttachment> attachments) {
+    final seen = <String, int>{};
+    return [
+      for (final attachment in attachments)
+        () {
+          final key = _attachmentKey(attachment);
+          final count = seen[key] = (seen[key] ?? 0) + 1;
+          return count == 1 ? key : '$key#$count';
+        }(),
+    ];
+  }
+
+  static const _derivedAttachmentFields = {
+    'blurredThumbnail',
+    'strokesContentHash',
+  };
+
   static Future<List<NoteAttachment>> _mergeAttachments(
     List<NoteAttachment>? a,
     List<NoteAttachment> l,
     List<NoteAttachment> r,
   ) async {
-    final base = {for (final item in a ?? const []) _attachmentKey(item): item};
-    final local = {for (final item in l) _attachmentKey(item): item};
-    final remote = {for (final item in r) _attachmentKey(item): item};
+    final ancestors = a ?? const <NoteAttachment>[];
+    final ancestorKeys = _attachmentKeys(ancestors);
+    final localKeys = _attachmentKeys(l);
+    final remoteKeys = _attachmentKeys(r);
+    final base = {
+      for (var i = 0; i < ancestors.length; i++) ancestorKeys[i]: ancestors[i],
+    };
+    final local = {for (var i = 0; i < l.length; i++) localKeys[i]: l[i]};
+    final remote = {for (var i = 0; i < r.length; i++) remoteKeys[i]: r[i]};
     final fileContents = <String, Future<String>>{};
     Future<String> fileContent(String path) => fileContents[path] ??= () async {
       try {
@@ -392,8 +390,9 @@ class NoteSyncConflictResolver {
 
     final present = <String>{};
     final merged = <NoteAttachment>[];
-    for (final item in r) {
-      final key = _attachmentKey(item);
+    for (var i = 0; i < r.length; i++) {
+      final item = r[i];
+      final key = remoteKeys[i];
       if (!present.add(key)) continue;
       final ancestor = base[key];
       final mine = local[key];
@@ -409,8 +408,9 @@ class NoteSyncConflictResolver {
             : item,
       );
     }
-    for (final item in l) {
-      final key = _attachmentKey(item);
+    for (var i = 0; i < l.length; i++) {
+      final item = l[i];
+      final key = localKeys[i];
       if (remote.containsKey(key) || !present.add(key)) continue;
       final ancestor = base[key];
       if (ancestor == null || await changed(item, ancestor)) merged.add(item);

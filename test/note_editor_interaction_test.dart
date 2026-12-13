@@ -398,15 +398,9 @@ void main() {
             tester.widget<QuillEditor>(cell).controller.document.toPlainText(),
             '\n',
           );
-          for (
-            var undo = 0;
-            undo < 2 && owner.controller.document.toPlainText() != original;
-            undo++
-          ) {
-            expect(root.controller.document.history.hasUndo, isTrue);
-            root.controller.undo();
-            await tester.pump();
-          }
+          expect(root.controller.document.history.hasUndo, isTrue);
+          root.controller.undo();
+          await tester.pump();
           expect(owner.controller.document.toPlainText(), original);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -417,7 +411,7 @@ void main() {
   );
 
   testWidgets(
-    'table scrollbar stays in its gutter before focus and fades when idle',
+    'table scrollbar stays in its gutter and visible while the table overflows',
     (tester) async {
       tester.view.physicalSize = const Size(420, 800);
       tester.view.devicePixelRatio = 1;
@@ -482,7 +476,7 @@ void main() {
       expectThumbBelowGrid();
       await tester.pump(const Duration(seconds: 2));
       await tester.pumpAndSettle();
-      expect(painter().fadeoutOpacityAnimation.value, 0);
+      expect(painter().fadeoutOpacityAnimation.value, 1);
       final cell = find
           .descendant(
             of: find.byType(NoteTableView),

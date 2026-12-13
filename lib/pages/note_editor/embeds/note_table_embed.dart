@@ -125,13 +125,12 @@ class NoteTableView extends StatefulWidget {
 class _NoteTableViewState extends State<NoteTableView> {
   static const _edge = 32.0;
   static const _controlExtent = 44.0;
-  // Top-level tables keep the layout of a regular note column on narrow
-  // screens and are scaled down to fit, so text wraps as on larger devices.
-  // Tables too wide to stay legible keep their size and scroll instead.
-  static const _referenceWidth = 640.0;
-  static const _minimumScale = 0.5;
-  double _scale = 1;
-  double? _resizeScale;
+
+  static const _comfortableColumnWidth = 140.0;
+  static const _fadeExtent = 24.0;
+  List<double> _columnEdges = const [];
+  double _leadingExtent = 0;
+  double _viewportWidth = 0;
   static const _dragDevices = {
     PointerDeviceKind.touch,
     PointerDeviceKind.mouse,
@@ -346,7 +345,6 @@ class _NoteTableViewState extends State<NoteTableView> {
   }) {
     void start(DragStartDetails details) {
       _resizeBase = _table;
-      _resizeScale = _scale;
       _resizeOrigin = row
           ? details.globalPosition.dy
           : details.globalPosition.dx;
@@ -359,7 +357,7 @@ class _NoteTableViewState extends State<NoteTableView> {
       final position = row
           ? details.globalPosition.dy
           : details.globalPosition.dx;
-      final next = (_resizeSize + (position - _resizeOrigin) / _scale).clamp(
+      final next = (_resizeSize + position - _resizeOrigin).clamp(
         row ? NoteTableData.minRowHeight : NoteTableData.minColumnWidth,
         4096.0,
       );
@@ -418,7 +416,6 @@ class _NoteTableViewState extends State<NoteTableView> {
   void _finishResize() {
     final value = _resizing;
     _resizeBase = null;
-    _resizeScale = null;
     if (value == null) return;
     setState(() => _resizing = null);
     _commit(value);
@@ -460,44 +457,26 @@ class _NoteTableViewState extends State<NoteTableView> {
         final available = constraints.maxWidth.isFinite
             ? constraints.maxWidth
             : 320.0;
-        final scalable = !preview && !nested;
-        List<double> columnsFor(double layoutWidth) {
-          final defaultWidth = math.max(
-            NoteTableData.minColumnWidth,
-            (layoutWidth - origin - 2 - controlGutter) / _table.columns,
-          );
-          return List.generate(
-            _table.columns,
-            (i) => _table.columnWidths[i] ?? defaultWidth,
-          );
-        }
-
-        var widths = columnsFor(
-          scalable ? math.max(available, _referenceWidth) : available,
+        final defaultWidth = math.max(
+          preview || nested
+              ? NoteTableData.minColumnWidth
+              : _comfortableColumnWidth,
+          (available - origin - 2 - controlGutter) / _table.columns,
         );
-        var contentWidth =
+        final widths = List.generate(
+          _table.columns,
+          (i) => _table.columnWidths[i] ?? defaultWidth,
+        );
+        final contentWidth =
             origin + widths.fold(0.0, (a, b) => a + b) + controlGutter;
-        var fit = available / contentWidth;
-        // A table too wide to scale down keeps its own size and scrolls, so
-        // its default columns are sized for the editor rather than the
-        // reference width.
-        if (scalable && fit < _minimumScale && (_resizeScale ?? 1) == 1) {
-          widths = columnsFor(available);
-          contentWidth =
-              origin + widths.fold(0.0, (a, b) => a + b) + controlGutter;
-          fit = available / contentWidth;
-        }
         final xs = <double>[origin];
         for (final width in widths) {
           xs.add(xs.last + width);
         }
-        // A resize keeps the scale it started with so the grip stays under
-        // the pointer; the table is fitted again once the drag ends.
-        final scale =
-            _resizeScale ??
-            (scalable && fit < 1 && fit >= _minimumScale ? fit : 1.0);
-        _scale = scale;
-        final viewportWidth = available / scale;
+        final viewportWidth = available;
+        _columnEdges = xs;
+        _leadingExtent = edge;
+        _viewportWidth = viewportWidth;
         final horizontalOverflow = contentWidth > viewportWidth + 0.5;
         final horizontalGutter = !preview && horizontalOverflow ? 16.0 : 0.0;
         Widget grid = DecoratedBox(
@@ -512,161 +491,168 @@ class _NoteTableViewState extends State<NoteTableView> {
             child: SizedBox(
               width: viewportWidth,
               height: viewportHeight + border + controlGutter,
-              child: SingleChildScrollView(
-                key: ValueKey('table_horizontal_${_table.id}'),
-                controller: _horizontal,
-                scrollDirection: Axis.horizontal,
-                physics: preview ? const NeverScrollableScrollPhysics() : null,
-                child: SizedBox(
-                  width: contentWidth,
-                  child: AnimatedBuilder(
-                    animation: _horizontal,
-                    builder: (context, _) {
-                      final left = _horizontal.hasClients
-                          ? _horizontal.offset
-                          : 0.0;
-                      final top = preview ? 0.0 : _visibleTop / scale;
-                      final bottom = preview
-                          ? viewportHeight
-                          : (_visibleBottom ??
-                                    MediaQuery.sizeOf(context).height) /
-                                scale;
-                      final columns = [
-                        for (var c = 0; c < widths.length; c++)
-                          if (xs[c + 1] >= left &&
-                              xs[c] <= left + viewportWidth)
-                            c,
-                      ];
-                      final rows = [
-                        for (var r = 0; r < heights.length; r++)
-                          if (ys[r + 1] >= top - 72 && ys[r] <= bottom) r,
-                      ];
-                      final cells = <String>{
-                        for (final r in rows)
-                          for (final c in columns) '$r:$c',
-                        ?_activeCell,
-                      };
-                      return SizedBox(
-                        width: contentWidth,
-                        height: ys.last + controlGutter,
-                        child: Stack(
-                          children: [
-                            for (final position in cells)
-                              _buildCell(
-                                position,
-                                xs,
-                                ys,
-                                widths,
-                                heights,
-                                colors,
-                              ),
-                            if (showHeaders) ...[
-                              for (final c in columns)
-                                Positioned(
-                                  left: xs[c],
-                                  top: top,
-                                  width: widths[c],
-                                  height: edge,
-                                  child: ColoredBox(
-                                    color: colors.surfaceContainerHigh,
-                                    child: Center(
-                                      child: Text(
-                                        _columnLabel(c),
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .labelSmall,
+              child: _edgeFade(
+                enabled: !preview,
+                fade: horizontalOverflow,
+                leading: edge,
+                child: SingleChildScrollView(
+                  key: ValueKey('table_horizontal_${_table.id}'),
+                  controller: _horizontal,
+                  scrollDirection: Axis.horizontal,
+                  physics: preview
+                      ? const NeverScrollableScrollPhysics()
+                      : null,
+                  child: SizedBox(
+                    width: contentWidth,
+                    child: AnimatedBuilder(
+                      animation: _horizontal,
+                      builder: (context, _) {
+                        final left = _horizontal.hasClients
+                            ? _horizontal.offset
+                            : 0.0;
+                        final top = preview ? 0.0 : _visibleTop;
+                        final bottom = preview
+                            ? viewportHeight
+                            : (_visibleBottom ??
+                                  MediaQuery.sizeOf(context).height);
+                        final columns = [
+                          for (var c = 0; c < widths.length; c++)
+                            if (xs[c + 1] >= left &&
+                                xs[c] <= left + viewportWidth)
+                              c,
+                        ];
+                        final rows = [
+                          for (var r = 0; r < heights.length; r++)
+                            if (ys[r + 1] >= top - 72 && ys[r] <= bottom) r,
+                        ];
+                        final cells = <String>{
+                          for (final r in rows)
+                            for (final c in columns) '$r:$c',
+                          ?_activeCell,
+                        };
+                        return SizedBox(
+                          width: contentWidth,
+                          height: ys.last + controlGutter,
+                          child: Stack(
+                            children: [
+                              for (final position in cells)
+                                _buildCell(
+                                  position,
+                                  xs,
+                                  ys,
+                                  widths,
+                                  heights,
+                                  colors,
+                                ),
+                              if (showHeaders) ...[
+                                for (final c in columns)
+                                  Positioned(
+                                    left: xs[c],
+                                    top: top,
+                                    width: widths[c],
+                                    height: edge,
+                                    child: ColoredBox(
+                                      color: colors.surfaceContainerHigh,
+                                      child: Center(
+                                        child: Text(
+                                          _columnLabel(c),
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelSmall,
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              for (final r in rows)
-                                Positioned(
-                                  left: left,
-                                  top: ys[r],
-                                  width: edge,
-                                  height: heights[r],
-                                  child: ColoredBox(
-                                    color: colors.surfaceContainerHigh,
-                                    child: Center(
-                                      child: Text(
-                                        '${r + 1}',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .labelSmall,
+                                for (final r in rows)
+                                  Positioned(
+                                    left: left,
+                                    top: ys[r],
+                                    width: edge,
+                                    height: heights[r],
+                                    child: ColoredBox(
+                                      color: colors.surfaceContainerHigh,
+                                      child: Center(
+                                        child: Text(
+                                          '${r + 1}',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelSmall,
+                                        ),
                                       ),
                                     ),
                                   ),
+                              ],
+                              if (activeIndices != null) ...[
+                                Positioned(
+                                  left:
+                                      xs[activeIndices[1]] +
+                                      (widths[activeIndices[1]] -
+                                              _controlExtent) /
+                                          2,
+                                  top: top + origin - _controlExtent / 2,
+                                  width: _controlExtent,
+                                  height: _controlExtent,
+                                  child: _menu(
+                                    row: false,
+                                    index: activeIndices[1],
+                                  ),
                                 ),
+                                Positioned(
+                                  left: left + origin - _controlExtent / 2,
+                                  top:
+                                      ys[activeIndices[0]] +
+                                      (heights[activeIndices[0]] -
+                                              _controlExtent) /
+                                          2,
+                                  width: _controlExtent,
+                                  height: _controlExtent,
+                                  child: _menu(
+                                    row: true,
+                                    index: activeIndices[0],
+                                  ),
+                                ),
+                                Positioned(
+                                  key: const ValueKey(
+                                    'table_column_resize_control',
+                                  ),
+                                  left:
+                                      xs[activeIndices[1] + 1] -
+                                      _controlExtent / 2,
+                                  top:
+                                      ys[activeIndices[0]] +
+                                      (heights[activeIndices[0]] - 56) / 2,
+                                  width: _controlExtent,
+                                  height: 56,
+                                  child: _resizeHandle(
+                                    row: false,
+                                    index: activeIndices[1],
+                                    size: widths[activeIndices[1]],
+                                  ),
+                                ),
+                                Positioned(
+                                  key: const ValueKey(
+                                    'table_row_resize_control',
+                                  ),
+                                  left:
+                                      xs[activeIndices[1]] +
+                                      (widths[activeIndices[1]] - 56) / 2,
+                                  top:
+                                      ys[activeIndices[0] + 1] -
+                                      _controlExtent / 2,
+                                  width: 56,
+                                  height: _controlExtent,
+                                  child: _resizeHandle(
+                                    row: true,
+                                    index: activeIndices[0],
+                                    size: heights[activeIndices[0]],
+                                  ),
+                                ),
+                              ],
                             ],
-                            if (activeIndices != null) ...[
-                              // Only the selected cell exposes edge actions and resize grips.
-                              Positioned(
-                                left:
-                                    xs[activeIndices[1]] +
-                                    (widths[activeIndices[1]] -
-                                            _controlExtent) /
-                                        2,
-                                top: top + origin - _controlExtent / 2,
-                                width: _controlExtent,
-                                height: _controlExtent,
-                                child: _menu(
-                                  row: false,
-                                  index: activeIndices[1],
-                                ),
-                              ),
-                              Positioned(
-                                left: left + origin - _controlExtent / 2,
-                                top:
-                                    ys[activeIndices[0]] +
-                                    (heights[activeIndices[0]] -
-                                            _controlExtent) /
-                                        2,
-                                width: _controlExtent,
-                                height: _controlExtent,
-                                child: _menu(
-                                  row: true,
-                                  index: activeIndices[0],
-                                ),
-                              ),
-                              Positioned(
-                                key: const ValueKey(
-                                  'table_column_resize_control',
-                                ),
-                                left:
-                                    xs[activeIndices[1] + 1] -
-                                    _controlExtent / 2,
-                                top:
-                                    ys[activeIndices[0]] +
-                                    (heights[activeIndices[0]] - 56) / 2,
-                                width: _controlExtent,
-                                height: 56,
-                                child: _resizeHandle(
-                                  row: false,
-                                  index: activeIndices[1],
-                                  size: widths[activeIndices[1]],
-                                ),
-                              ),
-                              Positioned(
-                                key: const ValueKey('table_row_resize_control'),
-                                left:
-                                    xs[activeIndices[1]] +
-                                    (widths[activeIndices[1]] - 56) / 2,
-                                top:
-                                    ys[activeIndices[0] + 1] -
-                                    _controlExtent / 2,
-                                width: 56,
-                                height: _controlExtent,
-                                child: _resizeHandle(
-                                  row: true,
-                                  index: activeIndices[0],
-                                  size: heights[activeIndices[0]],
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      );
-                    },
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -684,15 +670,6 @@ class _NoteTableViewState extends State<NoteTableView> {
             ),
           );
         }
-        if (scalable) {
-          // Always wrapped, so a scale change during a resize keeps state.
-          grid = FittedBox(
-            key: ValueKey('table_scale_${_table.id}'),
-            fit: BoxFit.scaleDown,
-            alignment: AlignmentDirectional.topStart,
-            child: SizedBox(width: viewportWidth, child: grid),
-          );
-        }
         return ScrollConfiguration(
           behavior: ScrollConfiguration.of(context)
               .copyWith(scrollbars: false, dragDevices: _dragDevices),
@@ -702,13 +679,101 @@ class _NoteTableViewState extends State<NoteTableView> {
     );
   }
 
+  Widget _edgeFade({
+    required bool enabled,
+    required bool fade,
+    required double leading,
+    required Widget child,
+  }) {
+    if (!enabled) return child;
+    return AnimatedBuilder(
+      animation: _horizontal,
+      child: child,
+      builder: (context, child) {
+        final position = _horizontal.hasClients ? _horizontal.position : null;
+        final hiddenBefore =
+            fade &&
+            position != null &&
+            position.hasContentDimensions &&
+            position.pixels > position.minScrollExtent + 0.5;
+        final hiddenAfter =
+            fade &&
+            (position == null ||
+                !position.hasContentDimensions ||
+                position.pixels < position.maxScrollExtent - 0.5);
+        return ShaderMask(
+          key: ValueKey('table_edge_fade_${_table.id}'),
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (bounds) {
+            final width = bounds.width;
+            if (width <= 0) {
+              return const LinearGradient(colors: [Colors.black, Colors.black])
+                  .createShader(bounds);
+            }
+            double at(double x) => (x / width).clamp(0.0, 1.0);
+            return LinearGradient(
+              colors: [
+                Colors.black,
+                Colors.black,
+                hiddenBefore ? Colors.transparent : Colors.black,
+                Colors.black,
+                Colors.black,
+                hiddenAfter ? Colors.transparent : Colors.black,
+              ],
+              stops: [
+                0,
+                at(leading),
+                at(leading),
+                at(leading + _fadeExtent),
+                at(width - _fadeExtent),
+                1,
+              ],
+            ).createShader(bounds);
+          },
+          child: child,
+        );
+      },
+    );
+  }
+
+  void _revealColumn(int column) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_horizontal.hasClients) return;
+      final edges = _columnEdges;
+      if (column + 1 >= edges.length) return;
+      final position = _horizontal.position;
+      if (!position.hasContentDimensions) return;
+      final offset = position.pixels;
+      final start = edges[column] - _leadingExtent - _fadeExtent;
+      final end = edges[column + 1] + _fadeExtent - _viewportWidth;
+      final double target;
+      if (start < offset) {
+        target = start;
+      } else if (end > offset) {
+        target = math.min(start, end);
+      } else {
+        return;
+      }
+      final clamped = target.clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if ((clamped - offset).abs() < 0.5) return;
+      _horizontal.animateTo(
+        clamped,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
   Widget _scrollbar({
     required bool scrollable,
     required Widget child,
   }) => RawScrollbar(
     key: ValueKey('table_horizontal_scrollbar_${_table.id}'),
     controller: _horizontal,
-    thumbVisibility: false,
+    thumbVisibility: scrollable,
     interactive: scrollable,
     // The table owns its gutter; screen safe-area padding belongs outside it.
     padding: EdgeInsets.zero,
@@ -779,6 +844,7 @@ class _NoteTableViewState extends State<NoteTableView> {
                 _activeCell = position;
                 _activeController = controller;
               });
+              _revealColumn(column);
             },
             onChanged: (delta) => _commit(_table.withCell(row, column, delta)),
           ),

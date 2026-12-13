@@ -198,8 +198,6 @@ class SketchData {
     }
   }
 
-  /// Takes every field of [other], keeping this object for those holding it,
-  /// such as an open sketch page.
   void assignFrom(SketchData other) {
     strokes = other.strokes;
     aspectRatio = other.aspectRatio;

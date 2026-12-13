@@ -10,6 +10,7 @@ import 'package:better_keep/services/note_sync_conflict_resolver.dart';
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 
 import 'package:better_keep/dialogs/snackbar.dart';
 import 'package:better_keep/models/base_model.dart';
@@ -123,13 +124,11 @@ class NoteSketchSaveException implements Exception {
   String toString() => cause == null ? message : '$message: $cause';
 }
 
-/// The stored note changed after the editor captured its base revision, so
-/// writing the editor snapshot would discard another device's edit.
 bool _isStoredLocked(Map<String, Object?> row) =>
     row['locked'] == 1 || row['locked'] == true;
 
-class _LockChangedElsewhere implements Exception {
-  const _LockChangedElsewhere();
+class _NoteSourceChanged implements Exception {
+  const _NoteSourceChanged();
 }
 
 class NoteEditorBaseChanged implements Exception {
@@ -139,7 +138,13 @@ class NoteEditorBaseChanged implements Exception {
   String toString() => 'The stored note changed while it was being edited';
 }
 
-/// Editable title and content as currently persisted for one note.
+typedef NoteLockEdit = ({
+  String title,
+  String content,
+  String plainText,
+  String? baseContent,
+});
+
 class StoredNoteEditorState {
   const StoredNoteEditorState(this.title, this.content, this.row);
 
@@ -317,6 +322,7 @@ class Note extends BaseModel<Note> {
   /// Raw encrypted attachments string for async decryption.
   /// Set when attachments are encrypted and need to be decrypted in decryptFields().
   String? _rawEncryptedAttachments;
+  String? _storedAttachments;
 
   // Cached checkbox count to avoid repeated JSON parsing
   ({int total, int checked})? _cachedCheckboxCount;
@@ -824,6 +830,9 @@ class Note extends BaseModel<Note> {
       color: Color(colorValue),
     );
 
+    if (obj['attachments'] case final String value) {
+      note._storedAttachments = value;
+    }
     // Store raw encrypted attachments string for async decryption
     if (rawAttachmentsStr != null) {
       note._rawEncryptedAttachments = rawAttachmentsStr;
@@ -920,7 +929,6 @@ class Note extends BaseModel<Note> {
     required Map<String, dynamic> incoming,
     required Future<bool> Function(Transaction) commitAttachments,
     required SyncVersion incomingVersion,
-    bool resolveConflict = false,
     void Function()? onMerged,
   }) async {
     _requireCompleteNote();
@@ -966,9 +974,11 @@ class Note extends BaseModel<Note> {
         SyncEntityKind.note,
         incomingVersion.entityId,
       );
-      final conflict = resolveConflict
-          ? await NoteSyncBase.detect(txn, incomingVersion, linear: true)
-          : null;
+      final conflict = await NoteSyncBase.detect(
+        txn,
+        incomingVersion,
+        linear: true,
+      );
       if (!mapEquals(currentRow, expectedRow) ||
           !mapEquals(currentTrack, expectedSyncRow) ||
           (conflict == null &&
@@ -1038,9 +1048,14 @@ class Note extends BaseModel<Note> {
     _copyMetadataFrom(stored, attachments: true);
   }
 
-  /// The sync identity a lock change writes: the stored one, else this
-  /// instance's, else a new one for a note that never had one. Writing the
-  /// row without it would publish the note's deletion.
+  bool _differentIdentity(Map<String, Object?> row) {
+    final stored = row['sync_id'];
+    return stored is String &&
+        stored.isNotEmpty &&
+        (syncId?.isNotEmpty ?? false) &&
+        syncId != stored;
+  }
+
   String _identityFor(Map<String, Object?>? storedRow) {
     final stored = storedRow?['sync_id'];
     if (stored is String && stored.isNotEmpty) return stored;
@@ -1058,15 +1073,12 @@ class Note extends BaseModel<Note> {
     labels = stored.labels;
     color = stored.color;
     reminder = stored.reminder;
-    if (attachments) _adoptAttachments(stored.attachments);
+    if (attachments) {
+      _adoptAttachments(stored.attachments);
+      _storedAttachments = stored._storedAttachments;
+    }
   }
 
-  /// Takes the stored attachment list while keeping this instance's objects
-  /// for attachments it already holds, so pages editing one keep editing the
-  /// listed object, and ids assigned here but not yet stored are kept. A kept
-  /// attachment takes the stored data whenever that differs, into the image,
-  /// sketch or recording object it already holds, which open viewers and
-  /// sketch pages find by identity.
   void _adoptAttachments(List<NoteAttachment> stored) {
     String payload(NoteAttachment attachment) =>
         json.encode(attachment.toJson()..remove('id'));
@@ -1295,10 +1307,10 @@ class Note extends BaseModel<Note> {
   ///
   /// The transition is fail-closed: [NoteLockException] is thrown unless all
   /// required files are staged, verified, and committed atomically.
-  Future<void> lock(String password) =>
-      _enqueueMutation(() => _lockWithinMutation(password));
+  Future<void> lock(String password, {NoteLockEdit? edit}) =>
+      _enqueueMutation(() => _lockWithinMutation(password, edit));
 
-  Future<void> _lockWithinMutation(String password) async {
+  Future<void> _lockWithinMutation(String password, NoteLockEdit? edit) async {
     if (_locked) {
       return;
     }
@@ -1307,9 +1319,9 @@ class Note extends BaseModel<Note> {
       throw const NoteLockException('A PIN is required to lock this note');
     }
 
-    final stateFingerprint = _NoteLockStateFingerprint.capture(this);
-    final authenticatedContent = content ?? '';
-    final authenticatedPlainText = plainText;
+    final source = _NoteLockStateFingerprint.capture(this);
+    final authenticatedContent = edit?.content ?? content ?? '';
+    final authenticatedPlainText = edit?.plainText ?? plainText;
     final originalId = id;
     final wasNew = originalId == null;
     Map<String, Object?>? expectedRow;
@@ -1329,18 +1341,47 @@ class Note extends BaseModel<Note> {
         );
       }
       if (rows.isEmpty) {
+        if (edit != null) throw const NoteEditorBaseChanged();
         throw const NoteLockException(
           'The note no longer exists locally; reload it before locking',
         );
       }
       expectedRow = Map<String, Object?>.from(rows.single);
       if (_isStoredLocked(expectedRow)) {
+        if (edit != null) throw const NoteEditorBaseChanged();
         throw const NoteLockException(
           'The note was locked elsewhere; reload it before locking',
         );
       }
+      late final Note stored;
+      try {
+        stored = await Note.fromJsonAsync(expectedRow, strict: true);
+      } catch (error) {
+        throw NoteLockException(
+          'Unable to read the note before locking',
+          error,
+        );
+      }
+      if (!source.matches(this)) {
+        throw const NoteLockException(
+          'The note changed while preparing the lock',
+        );
+      }
+      if (stored.content != (edit?.baseContent ?? content ?? '') ||
+          (edit == null && stored.title != (title ?? '')) ||
+          _differentIdentity(expectedRow)) {
+        if (edit != null) throw const NoteEditorBaseChanged();
+        throw const NoteLockException('The note changed before locking');
+      }
+      _copyMetadataFrom(
+        stored,
+        attachments: _storedAttachments != stored._storedAttachments,
+      );
     }
 
+    final stateFingerprint = wasNew
+        ? source
+        : _NoteLockStateFingerprint.capture(this);
     late final NoteLockFileOperations operations;
     late final NoteLockJournal journal;
     try {
@@ -1389,7 +1430,7 @@ class Note extends BaseModel<Note> {
       final detached = Note(
         id: noteId,
         syncId: identity,
-        title: title,
+        title: edit?.title ?? title,
         labels: labels,
         content: encryptedContent,
         reminder: reminder,
@@ -1435,6 +1476,8 @@ class Note extends BaseModel<Note> {
       // in-memory transition.
       id = noteId;
       syncId = identity;
+      title = detached.title;
+      _storedAttachments = attachmentsValue;
       if (!_publishAttachments(attachments, workingAttachments)) {
         attachments = workingAttachments;
       }
@@ -1473,7 +1516,10 @@ class Note extends BaseModel<Note> {
       }
 
       AppLogger.error('Error locking note', error, stackTrace);
-      if (error is NoteLockException) rethrow;
+      if (error is NoteLockException ||
+          (edit != null && error is NoteEditorBaseChanged)) {
+        rethrow;
+      }
       throw NoteLockException('Failed to lock note', error);
     }
 
@@ -1543,9 +1589,7 @@ class Note extends BaseModel<Note> {
               Map<String, Object?>.from(currentRows.single),
               expectedRow,
             )) {
-          throw StateError(
-            'The note changed while it was being locked; reload and retry',
-          );
+          throw const NoteEditorBaseChanged();
         }
         final updated = await transaction.update(
           model,
@@ -2056,6 +2100,19 @@ class Note extends BaseModel<Note> {
           'The lock was removed elsewhere; reload the note',
         );
       }
+      final stored = await Note.fromJsonAsync(expectedRow, strict: true);
+      if (await _decryptPinContent(stored.content ?? '', password) !=
+              plaintextContent ||
+          stored.title != (title ?? '') ||
+          _differentIdentity(expectedRow)) {
+        throw const NoteLockRemovalException(
+          'The protected note changed before lock removal',
+        );
+      }
+      _copyMetadataFrom(
+        stored,
+        attachments: _storedAttachments != stored._storedAttachments,
+      );
     } on NoteLockRemovalException {
       rethrow;
     } catch (error) {
@@ -2139,6 +2196,7 @@ class Note extends BaseModel<Note> {
       databaseCommitted = true;
 
       syncId = identity;
+      _storedAttachments = row['attachments'] as String;
       if (!_publishAttachments(attachments, workingAttachments)) {
         attachments = workingAttachments;
       }
@@ -2478,10 +2536,11 @@ class Note extends BaseModel<Note> {
         committedPath = prepared.stagedPath;
       }
 
+      final base = await _attachmentBase();
       final attachment = buildAttachment(committedPath);
       pendingAttachment = attachment;
       attachments.add(attachment);
-      final result = await _saveWithinMutation();
+      final result = await _saveAttachments(base);
       if (result < 0) {
         attachments.remove(attachment);
         throw const NoteAttachmentCommitException(
@@ -2627,8 +2686,76 @@ class Note extends BaseModel<Note> {
     );
   }
 
+  Future<Map<String, Object?>?> _attachmentBase() async {
+    if (id == null) return null;
+    final rows = await AppState.db.query(
+      model,
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty ||
+        _differentIdentity(rows.single) ||
+        _isStoredLocked(rows.single) != _locked) {
+      throw const NoteEditorBaseChanged();
+    }
+    final row = rows.single;
+    final stored = await Note.fromJsonAsync(
+      Map<String, dynamic>.from(row),
+      strict: true,
+    );
+    if (_locked) {
+      if (!_unlocked || _password == null) throw const NoteEditorBaseChanged();
+      content = await _decryptPinContent(stored.content ?? '', _password!);
+    } else {
+      content = stored.content;
+      plainText = stored.plainText;
+    }
+    title = stored.title;
+    syncId = stored.syncId ?? syncId;
+    _copyMetadataFrom(
+      stored,
+      attachments: _storedAttachments != row['attachments'],
+    );
+    return row;
+  }
+
+  Future<int> _saveAttachments(
+    Map<String, Object?>? base, [
+    bool trackSync = true,
+  ]) => _saveWithinMutation(
+    trackSync,
+    ModelChangeOrigin.local,
+    base,
+    base == null
+        ? const {}
+        : (base.keys.toSet()
+            ..removeAll(['attachments', 'updated_at', 'sync_id'])),
+  );
+
+  Future<NoteAttachment> _removeAttachment(
+    NoteAttachment attachment,
+    Map<String, Object?>? base,
+  ) async {
+    final index = attachments.indexOf(attachment);
+    attachments.removeAt(index);
+    try {
+      if (await _saveAttachments(base) < 0) {
+        if (attachment.type == AttachmentType.sketch) {
+          throw const NoteSketchSaveException('Failed to delete the sketch');
+        }
+        throw StateError('Failed to delete attachment');
+      }
+    } catch (_) {
+      attachments.insert(index, attachment);
+      rethrow;
+    }
+    return attachment;
+  }
+
   Future<NoteAttachment> removeImage(NoteImage image) =>
       _enqueueMutation(() async {
+        final base = await _attachmentBase();
         if (!hasImage(image)) {
           throw Exception("Image not found in note attachments");
         }
@@ -2638,12 +2765,11 @@ class Note extends BaseModel<Note> {
               attachment.type == AttachmentType.image &&
               attachment.image == image,
         );
-        attachments.remove(removed);
-        await _saveWithinMutation();
-        return removed;
+        return _removeAttachment(removed, base);
       });
 
   Future<void> addSketch(SketchData sketch) => _enqueueMutation(() async {
+    final base = await _attachmentBase();
     if (hasSketch(sketch)) return;
 
     final previewImageSrc = sketch.previewImage ?? '';
@@ -2662,11 +2788,13 @@ class Note extends BaseModel<Note> {
         await _migrateSketchesToStrokesFiles();
       }
       await _protectNewAttachment(attachment);
+      if (await _saveAttachments(base) < 0) {
+        throw const NoteSketchSaveException('Failed to save sketch');
+      }
     } catch (_) {
       attachments.remove(attachment);
       rethrow;
     }
-    await _saveWithinMutation();
   });
 
   bool hasSketch(SketchData sketch) {
@@ -2677,27 +2805,25 @@ class Note extends BaseModel<Note> {
     );
   }
 
-  Future<NoteAttachment> removeSketch(SketchData sketch) =>
-      _enqueueMutation(() async {
-        if (!hasSketch(sketch)) {
-          throw Exception("Sketch not found in note attachments");
-        }
+  Future<NoteAttachment> removeSketch(SketchData sketch) async {
+    final removed = await removeSketchIfCurrent(sketch, () async => true);
+    if (removed == null) throw const NoteEditorBaseChanged();
+    return removed;
+  }
 
-        final index = attachments.indexWhere(
-          (attachment) =>
-              attachment.type == AttachmentType.sketch &&
-              attachment.sketch == sketch,
-        );
-        final removed = attachments[index];
-        attachments.remove(removed);
-        final result = await _saveWithinMutation();
-        if (result < 0) {
-          attachments.insert(index, removed);
-          throw const NoteSketchSaveException('Failed to delete the sketch');
-        }
-        await _deleteSketchFiles(sketch);
-        return removed;
-      });
+  Future<NoteAttachment?> removeSketchIfCurrent(
+    SketchData sketch,
+    Future<bool> Function() isCurrent,
+  ) => _enqueueMutation(() async {
+    final base = await _attachmentBase();
+    if (!hasSketch(sketch) || !await isCurrent()) return null;
+    final attachment = attachments.firstWhere(
+      (item) => identical(item.sketch, sketch),
+    );
+    await _removeAttachment(attachment, base);
+    await _deleteSketchFiles(sketch);
+    return attachment;
+  });
 
   /// Deletes local files associated with a sketch (preview image, strokes file, background image).
   Future<void> _deleteSketchFiles(SketchData sketch) async {
@@ -2717,8 +2843,9 @@ class Note extends BaseModel<Note> {
         files.add(sketch.backgroundImage!);
       }
 
+      final retained = attachments.expand(_getAttachmentPaths).toSet();
       for (final file in files) {
-        if (await fs.exists(file)) {
+        if (!retained.contains(file) && await fs.exists(file)) {
           await fs.delete(file);
           AppLogger.log('Deleted sketch file: $file');
         }
@@ -2750,14 +2877,31 @@ class Note extends BaseModel<Note> {
 
   Future<void> updateRecording(NoteRecording recording) =>
       _enqueueMutation(() async {
-        final index = attachments.indexWhere(
-          (attachment) =>
-              attachment.type == AttachmentType.audio &&
-              attachment.recording!.src == recording.src,
-        );
-        if (index != -1) {
-          attachments[index].recording = recording;
-          await _saveWithinMutation();
+        final held = attachments
+            .where((item) => item.recording?.src == recording.src)
+            .firstOrNull;
+        if (held == null) return;
+        final title = recording.title;
+        final transcript = recording.transcript;
+        final rename = held.recording!.title != title;
+        final transcribe = held.recording!.transcript != transcript;
+        final base = await _attachmentBase();
+        final target = attachments.contains(held)
+            ? held.recording
+            : recordings.where((item) => item.src == recording.src).firstOrNull;
+        if (target == null) throw const NoteEditorBaseChanged();
+        final previousTitle = target.title;
+        final previousTranscript = target.transcript;
+        if (rename) target.title = title;
+        if (transcribe) target.transcript = transcript;
+        try {
+          if (await _saveAttachments(base) < 0) {
+            throw const NoteEditorBaseChanged();
+          }
+        } catch (_) {
+          target.title = previousTitle;
+          target.transcript = previousTranscript;
+          rethrow;
         }
       });
 
@@ -2771,6 +2915,7 @@ class Note extends BaseModel<Note> {
 
   Future<NoteAttachment> removeRecording(String src) =>
       _enqueueMutation(() async {
+        final base = await _attachmentBase();
         if (!hasRecording(src)) {
           throw Exception("Audio recording not found in note attachments");
         }
@@ -2780,9 +2925,7 @@ class Note extends BaseModel<Note> {
               attachment.type == AttachmentType.audio &&
               attachment.recording!.src == src,
         );
-        attachments.remove(removed);
-        await _saveWithinMutation();
-        return removed;
+        return _removeAttachment(removed, base);
       });
 
   Future<int> done() async {
@@ -2792,19 +2935,20 @@ class Note extends BaseModel<Note> {
       final currentReminder = reminder!;
       final nextReminder = currentReminder.getNextOccurrence();
       if (nextReminder != null) {
-        reminder = nextReminder.copyWith(
+        final next = nextReminder.copyWith(
           revision: currentReminder.revision + 1,
         );
-        completed = false; // Keep it active for repeating reminders
-        final rowId = await save();
+        final rowId = await updateMetadata((note) {
+          note.reminder = next;
+          note.completed = false;
+        });
         if (rowId >= 0) await ReminderCoordinator.instance.schedule(this);
         return rowId;
       }
     }
 
     // Non-repeating reminder: mark as completed
-    completed = true;
-    final rowId = await save();
+    final rowId = await updateMetadata((note) => note.completed = true);
     if (rowId >= 0 && id != null) {
       await ReminderCoordinator.instance.cancel(id!);
     }
@@ -2815,9 +2959,10 @@ class Note extends BaseModel<Note> {
   Future<int> deleteReminder() async {
     final previousReminder = reminder;
     final previousCompleted = completed;
-    reminder = null;
-    completed = false;
-    final rowId = await save();
+    final rowId = await updateMetadata((note) {
+      note.reminder = null;
+      note.completed = false;
+    });
     if (rowId < 0) {
       reminder = previousReminder;
       completed = previousCompleted;
@@ -2844,12 +2989,6 @@ class Note extends BaseModel<Note> {
   ///
   /// When a lock command is already queued, this operation runs afterward and
   /// uses the cached PIN to serialize the newer edit as protected content.
-  ///
-  /// When [expectedStoredContent] is given, the write happens only while the
-  /// stored content still equals it; otherwise, including when the stored
-  /// note cannot be read in this session, [NoteEditorBaseChanged] is thrown
-  /// and nothing is written, so the caller can merge first. A note deleted
-  /// meanwhile is written again rather than losing the editor's text.
   Future<int> saveEditorSnapshot({
     required String title,
     required String content,
@@ -2883,7 +3022,7 @@ class Note extends BaseModel<Note> {
         expectedRow = stored.row;
         _copyMetadataFrom(
           await Note.fromJsonAsync(Map<String, dynamic>.from(stored.row)),
-          attachments: !_locked,
+          attachments: true,
         );
       }
     }
@@ -2908,10 +3047,6 @@ class Note extends BaseModel<Note> {
     }
   });
 
-  /// Changes list metadata such as pin, color or labels without writing this
-  /// instance's title, content or attachments, which may predate a revision
-  /// sync stored meanwhile. [change] must set values rather than toggle them:
-  /// it runs now for the UI and again on the stored state when written.
   Future<int> updateMetadata(void Function(Note note) change) {
     change(this);
     return _enqueueMutation(() async {
@@ -2927,25 +3062,36 @@ class Note extends BaseModel<Note> {
               );
         if (rows.isEmpty) return _saveWithinMutation();
         final row = rows.single;
-        final storedLocked = row['locked'] == 1 || row['locked'] == true;
-        if (storedLocked == _locked) {
-          _copyMetadataFrom(
-            await Note.fromJsonAsync(Map<String, dynamic>.from(row)),
-            attachments: !_locked,
-          );
+        if (_differentIdentity(row)) return -1;
+        final stored = await Note.fromJsonAsync(Map<String, dynamic>.from(row));
+        final target = stored.locked == _locked ? this : stored;
+        if (identical(target, this)) {
+          _copyMetadataFrom(stored, attachments: true);
+          if (!_locked) {
+            title = stored.title;
+            content = stored.content;
+            plainText = stored.plainText;
+          }
         }
-        change(this);
-        final readable = await _readStoredEditorState();
-        if (readable != null) {
-          title = readable.title;
-          content = readable.content;
-        }
+        change(target);
         try {
-          return await _saveWithinMutation(true, ModelChangeOrigin.local, row, {
-            if (readable == null) ...['title', 'content', 'plain_text'],
-            if (readable == null || _locked) 'attachments',
-            'locked',
-          });
+          final result = await target._saveWithinMutation(
+            true,
+            ModelChangeOrigin.local,
+            row,
+            const {
+              'title',
+              'content',
+              'plain_text',
+              'attachments',
+              'locked',
+              'created_at',
+            },
+          );
+          if (result >= 0 && !identical(target, this)) {
+            _copyMetadataFrom(target, attachments: false);
+          }
+          return result;
         } on NoteEditorBaseChanged {
           if (attempt >= 4) return -1;
         }
@@ -2953,9 +3099,6 @@ class Note extends BaseModel<Note> {
     });
   }
 
-  /// Copies list metadata persisted by sync into this instance, which writes
-  /// its whole row on every save. Runs in the mutation order so an attachment
-  /// commit in progress cannot be replaced. Lock state and content are kept.
   Future<void> adoptStoredMetadata() => _enqueueMutation(() async {
     final noteId = id;
     if (noteId == null) return;
@@ -2969,15 +3112,10 @@ class Note extends BaseModel<Note> {
     final stored = await Note.fromJsonAsync(
       Map<String, dynamic>.from(rows.single),
     );
-    if (stored.locked != _locked) return;
-    _copyMetadataFrom(stored, attachments: !_locked);
+    if (stored.locked != _locked || _differentIdentity(rows.single)) return;
+    _copyMetadataFrom(stored, attachments: true);
   });
 
-  /// Reads the persisted editable state without changing this instance or
-  /// waiting for its queued mutations.
-  ///
-  /// Returns null when the row is missing, its lock state differs from this
-  /// instance, or its content cannot be decoded with the current session.
   Future<StoredNoteEditorState?> readStoredEditorState() =>
       _readStoredEditorState();
 
@@ -2993,7 +3131,7 @@ class Note extends BaseModel<Note> {
     if (rows.isEmpty) return null;
     final row = rows.single;
     final storedLocked = row['locked'] == 1 || row['locked'] == true;
-    if (storedLocked != _locked) return null;
+    if (storedLocked != _locked || _differentIdentity(row)) return null;
     try {
       final raw = row['content'] as String? ?? '';
       var plain = await LocalDataEncryption.instance.decryptString(raw);
@@ -3186,9 +3324,12 @@ class Note extends BaseModel<Note> {
     final nextRevision = (reminder?.revision ?? 0) + 1;
     final previousReminder = reminder;
     final previousCompleted = completed;
-    reminder = newReminder.copyWith(revision: nextRevision);
-    completed = false;
-    final rowId = await save();
+    final rowId = await updateMetadata((note) {
+      note.reminder = newReminder.copyWith(
+        revision: max(nextRevision, (note.reminder?.revision ?? 0) + 1),
+      );
+      note.completed = false;
+    });
     if (rowId < 0) {
       reminder = previousReminder;
       completed = previousCompleted;
@@ -3251,16 +3392,24 @@ class Note extends BaseModel<Note> {
   Future<void> persistSketchMutation(
     Future<void> Function() mutation, {
     bool trackSync = true,
+    void Function()? rollback,
   }) => _enqueueMutation(() async {
     if (_locked && (!_unlocked || _password == null || _password!.isEmpty)) {
       throw const NoteSketchSaveException(
         'Cannot save a locked sketch without an authenticated PIN session',
       );
     }
-    await mutation();
-    final result = await _saveWithinMutation(trackSync);
-    if (result < 0) {
-      throw const NoteSketchSaveException('Failed to save the sketch');
+    final base = await _attachmentBase();
+    final before = [...attachments];
+    try {
+      await mutation();
+      if (await _saveAttachments(base, trackSync) < 0) {
+        throw const NoteSketchSaveException('Failed to save the sketch');
+      }
+    } catch (_) {
+      attachments = before;
+      rollback?.call();
+      rethrow;
     }
   });
 
@@ -3293,13 +3442,21 @@ class Note extends BaseModel<Note> {
     ModelChangeOrigin origin,
   ) {
     requireCloudOperation();
-    super.notifyWithOrigin(event, origin);
+    try {
+      super.notifyWithOrigin(event, origin);
+    } catch (error, stackTrace) {
+      AppLogger.error('Notifying note listeners after save', error, stackTrace);
+    }
     if (trackSync) {
       final trigger = syncTriggerOverride;
-      if (trigger != null) {
-        trigger();
-      } else {
-        unawaited(NoteSyncService().sync());
+      try {
+        if (trigger != null) {
+          trigger();
+        } else {
+          unawaited(NoteSyncService().sync());
+        }
+      } catch (error, stackTrace) {
+        AppLogger.error('Starting sync after note save', error, stackTrace);
       }
     }
   }
@@ -3320,14 +3477,27 @@ class Note extends BaseModel<Note> {
           );
     final exists = existingRows.isNotEmpty;
     requireCloudOperation();
+    if (expectedRow != null &&
+        (!exists ||
+            _isStoredLocked(expectedRow) != _locked ||
+            !mapEquals(existingRows.single, expectedRow))) {
+      throw const NoteEditorBaseChanged();
+    }
     // Empty cloud notes are valid saved records; only discard unsaved drafts.
     if (isEmpty && !exists) return -1;
-    syncId ??= const Uuid().v4();
+    if (trackSync && exists && _differentIdentity(existingRows.single)) {
+      return -1;
+    }
+    syncId = _identityFor(
+      expectedRow ?? (trackSync ? existingRows.firstOrNull : null),
+    );
 
     // Migrate any old sketches to new strokes file format before saving. A
     // failed source write must prevent attachment metadata from being saved.
     try {
-      await _migrateSketchesToStrokesFiles();
+      if (!storedFields.contains('attachments')) {
+        await _migrateSketchesToStrokesFiles();
+      }
     } catch (error, stackTrace) {
       if (!cloudOperationIsCurrent()) rethrow;
       AppLogger.error(
@@ -3381,18 +3551,16 @@ class Note extends BaseModel<Note> {
                   throw const NoteEditorBaseChanged();
                 }
               } else if (trackSync) {
-                // A lock added or removed elsewhere must not be undone by an
-                // instance that has not seen it, such as an open editor.
                 final rows = await transaction.query(
                   model,
-                  columns: ['locked'],
+                  columns: ['locked', 'sync_id'],
                   where: 'id = ?',
                   whereArgs: [id],
                 );
-                final stored = rows.firstOrNull?['locked'];
                 if (rows.isNotEmpty &&
-                    (stored == 1 || stored == true) != _locked) {
-                  throw const _LockChangedElsewhere();
+                    (_isStoredLocked(rows.single) != _locked ||
+                        _differentIdentity(rows.single))) {
+                  throw const _NoteSourceChanged();
                 }
               }
               if (unchanged) {
@@ -3419,6 +3587,9 @@ class Note extends BaseModel<Note> {
             trackSync: trackSync,
             action: SyncAction.upload,
           );
+          _storedAttachments =
+              (written > 0 ? jsonObj : existingRows.single)['attachments']
+                  as String?;
           if (written > 0) {
             _notifyPersistedChange('updated', trackSync, origin);
           }
@@ -3426,9 +3597,11 @@ class Note extends BaseModel<Note> {
         } on NoteEditorBaseChanged {
           updatedAt = previousUpdatedAt;
           rethrow;
-        } on _LockChangedElsewhere {
+        } on _NoteSourceChanged {
           updatedAt = previousUpdatedAt;
-          AppLogger.log('Note $id kept unsaved: its lock changed elsewhere');
+          AppLogger.log(
+            'Note $id kept unsaved: its lock or identity changed elsewhere',
+          );
           snackbar(currentAppLocalizations().failedSaveNote, Colors.red);
           return -1;
         } catch (e) {
@@ -3458,6 +3631,7 @@ class Note extends BaseModel<Note> {
         trackSync: trackSync,
         action: SyncAction.upload,
       );
+      _storedAttachments = jsonObj['attachments'] as String?;
       createdAt ??= DateTime.parse(jsonObj['created_at'] as String);
       _notifyPersistedChange('created', trackSync, origin);
       return id!;
@@ -3540,11 +3714,12 @@ class Note extends BaseModel<Note> {
     final previousArchived = archived;
     final previousPinned = pinned;
     final previousReadOnly = readOnly;
-    trashed = true;
-    archived = false;
-    pinned = false;
-    readOnly = true;
-    final rowId = await save();
+    final rowId = await updateMetadata((note) {
+      note.trashed = true;
+      note.archived = false;
+      note.pinned = false;
+      note.readOnly = true;
+    });
     if (rowId < 0) {
       trashed = previousTrashed;
       archived = previousArchived;
@@ -3564,9 +3739,10 @@ class Note extends BaseModel<Note> {
   Future<void> restoreFromTrash() async {
     final previousTrashed = trashed;
     final previousReadOnly = readOnly;
-    trashed = false;
-    readOnly = false;
-    final rowId = await save();
+    final rowId = await updateMetadata((note) {
+      note.trashed = false;
+      note.readOnly = false;
+    });
     if (rowId < 0) {
       trashed = previousTrashed;
       readOnly = previousReadOnly;
@@ -3616,6 +3792,7 @@ class Note extends BaseModel<Note> {
   }
 
   Future<int> delete({
+    String? expectedDraftContent,
     bool trackSync = true,
     ModelChangeOrigin origin = ModelChangeOrigin.local,
   }) async {
@@ -3628,12 +3805,52 @@ class Note extends BaseModel<Note> {
     // Capture the note id before deletion for sync tracking
     final noteId = id!;
 
+    Map<String, Object?>? draft;
+    if (expectedDraftContent != null) {
+      final rows = await AppState.db.query(
+        model,
+        where: 'id = ?',
+        whereArgs: [noteId],
+        limit: 1,
+      );
+      if (rows.isEmpty ||
+          _differentIdentity(rows.single) ||
+          _isStoredLocked(rows.single)) {
+        return 0;
+      }
+      draft = rows.single;
+      final stored = await Note.fromJsonAsync(
+        Map<String, dynamic>.from(draft),
+        strict: true,
+      );
+      if (stored.content != expectedDraftContent ||
+          stored.title != (title ?? '') ||
+          stored.attachments.isNotEmpty ||
+          stored.reminder != null ||
+          stored.pinned ||
+          stored.archived ||
+          stored.trashed ||
+          stored.readOnly ||
+          (stored.labels?.isNotEmpty ?? false)) {
+        return 0;
+      }
+    }
     final result = await _persistLocalChange(
-      (transaction) =>
-          transaction.delete(model, where: 'id = ?', whereArgs: [noteId]),
+      (transaction) async {
+        if (draft != null) {
+          final rows = await transaction.query(
+            model,
+            where: 'id = ?',
+            whereArgs: [noteId],
+          );
+          if (rows.isEmpty || !mapEquals(rows.single, draft)) return 0;
+        }
+        return transaction.delete(model, where: 'id = ?', whereArgs: [noteId]);
+      },
       trackSync: trackSync,
       action: SyncAction.delete,
     );
+    if (result == 0 && expectedDraftContent != null) return 0;
     if (trackSync) {
       final trigger = syncTriggerOverride;
       if (trigger != null) {

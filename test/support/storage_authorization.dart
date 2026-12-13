@@ -9,13 +9,15 @@ class FakeStorageAuthorization extends StorageAuthorizationClient {
   int refreshes = 0;
   int cancellations = 0;
   @override
-  Future<PreparedStorageAuthorization> prepare(String provider) async =>
-      StorageAuthorizationOperation(
-        () => consent!(),
-        onCancel: () async {
-          cancellations++;
-        },
-      );
+  Future<PreparedStorageAuthorization> prepare(
+    String provider, {
+    bool useDefaultBrowser = false,
+  }) async => StorageAuthorizationOperation(
+    () => consent!(),
+    onCancel: () async {
+      cancellations++;
+    },
+  );
   @override
   Future<bool> supports(
     String provider,

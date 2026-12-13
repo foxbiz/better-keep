@@ -144,6 +144,8 @@ class _NoteEditorState extends State<NoteEditor>
   Future<void> _saveTail = Future<void>.value();
   Future<void>? _pendingLockOperation;
   Future<void>? _pendingLockRemovalOperation;
+  String? _pendingLockPin;
+  bool _choosingLockPin = false;
   bool _isLockQueued = false;
   bool _isLockRemovalQueued = false;
   bool _isClosing = false;
@@ -181,22 +183,16 @@ class _NoteEditorState extends State<NoteEditor>
   late Color _backgroundColor;
   int _noteSearchRevision = 0;
   bool _isKeyboardVisible = false;
-  String? _initialPlainText;
+  String? _initialDraftContent;
   // Compare editor snapshots with each other: opening a stored delta can
   // normalize it without the user editing anything.
   String? _savedEditorContent;
-  // The stored content this editor's text derives from. Saves write only over
-  // this revision; anything newer from another device is merged in first.
   String? _baseStoredContent;
   bool _savedAsCopy = false;
   bool _savingAsCopy = false;
 
-  /// This editor's edits went, or are going, to a new note, because the note
-  /// became unreadable here, such as when locked elsewhere.
   bool get _cannotEditAfterRecovery => _savedAsCopy || _savingAsCopy;
 
-  /// Nothing more can be written to this note: it is read-only or in the
-  /// trash, or its edits went to a new note after it was locked elsewhere.
   bool get _cannotEdit =>
       _cannotEditAfterRecovery || _note.readOnly || _note.trashed;
   String? _baseStoredTitle;
@@ -444,7 +440,7 @@ class _NoteEditorState extends State<NoteEditor>
         _baseStoredTitle = _note.title;
       }
       if (widget.deleteIfUnchanged) {
-        _initialPlainText = initialSnapshot.plainText;
+        _initialDraftContent = initialSnapshot.content;
       }
     }
 
@@ -1157,16 +1153,20 @@ class _NoteEditorState extends State<NoteEditor>
     if (_titleController.text != result.title) {
       _titleController.text = result.title;
     }
-    _note
-      ..title = result.title
-      ..content = result.content
-      ..plainText = result.plainText;
-    _savedEditorContent = _editorSnapshot(
-      result.title,
-      documentFromJsonSafe(result.bodyDelta),
-    ).content;
-    _baseStoredContent = result.content;
-    _baseStoredTitle = result.title;
+    if (result.unsaved) {
+      _scheduleAutosave();
+    } else {
+      _note
+        ..title = result.title
+        ..content = result.content
+        ..plainText = result.plainText;
+      _savedEditorContent = _editorSnapshot(
+        result.title,
+        documentFromJsonSafe(result.bodyDelta),
+      ).content;
+      _baseStoredContent = result.content;
+      _baseStoredTitle = result.title;
+    }
     _checkboxService.invalidateCache();
     _updateChecklistProgress();
     _checklistPromptController.updateBlock(null);
@@ -1222,16 +1222,20 @@ class _NoteEditorState extends State<NoteEditor>
     if (_titleController.text != result.title) {
       _titleController.text = result.title;
     }
-    _note
-      ..title = result.title
-      ..content = result.content
-      ..plainText = result.plainText;
-    _savedEditorContent = _editorSnapshot(
-      result.title,
-      documentFromJsonSafe(result.bodyDelta),
-    ).content;
-    _baseStoredContent = result.content;
-    _baseStoredTitle = result.title;
+    if (result.unsaved) {
+      _scheduleAutosave();
+    } else {
+      _note
+        ..title = result.title
+        ..content = result.content
+        ..plainText = result.plainText;
+      _savedEditorContent = _editorSnapshot(
+        result.title,
+        documentFromJsonSafe(result.bodyDelta),
+      ).content;
+      _baseStoredContent = result.content;
+      _baseStoredTitle = result.title;
+    }
     _checkboxService.invalidateCache();
     _updateChecklistProgress();
     _checklistPromptController.updateBlock(null);
@@ -1557,9 +1561,6 @@ class _NoteEditorState extends State<NoteEditor>
     });
   }
 
-  /// Brings a revision stored by sync into the open editor, keeping every
-  /// local edit made since [_baseStoredContent]. Returns false when the stored
-  /// state cannot be read, so callers must not write over it blindly.
   Future<bool> _mergeStoredRevision({bool adoptMetadata = false}) async {
     if (!mounted || _note.id == null || _savedAsCopy) return false;
     if (adoptMetadata) {
@@ -1594,8 +1595,6 @@ class _NoteEditorState extends State<NoteEditor>
       remote.title,
       remote.encode(),
     );
-    // The base moves only once the editor holds the merged text; a failed
-    // apply must leave saves guarded against the newer stored revision.
     _applyMergedContent(merged);
     _baseStoredContent = stored.content;
     _baseStoredTitle = stored.title;
@@ -1608,9 +1607,6 @@ class _NoteEditorState extends State<NoteEditor>
     return true;
   }
 
-  /// A disposed editor cannot show a merge, but its last snapshot must still
-  /// be combined with the stored revision rather than discarded or written
-  /// over it.
   Future<_NoteEditorSaveSnapshot?> _mergeSnapshotWithoutEditor(
     _NoteEditorSaveSnapshot snapshot,
   ) async {
@@ -1653,8 +1649,6 @@ class _NoteEditorState extends State<NoteEditor>
     return trimmed;
   }
 
-  // Quill rejects inserts after a document's final newline, so the change is
-  // computed without it and its block attributes are carried separately.
   static Delta _documentChange(Delta current, Delta target) {
     final change = _withoutFinalNewline(current)
         .diff(_withoutFinalNewline(target));
@@ -1682,8 +1676,6 @@ class _NoteEditorState extends State<NoteEditor>
         baseOffset: moved(selection.baseOffset),
         extentOffset: moved(selection.extentOffset),
       );
-      // Another device's text is not this user's to undo: it stays out of the
-      // history, which is rebased over it, and it does not move focus.
       final history = _controller.document.history;
       final previousIgnoreFocus = _controller.ignoreFocusOnTextChange;
       _controller.ignoreFocusOnTextChange = true;
@@ -2755,7 +2747,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   void _scheduleAutosave() {
-    if (_isClosing) return;
+    if (_isClosing || _choosingLockPin) return;
     _changeTimer?.cancel();
     _changeTimer = Timer(const Duration(seconds: 1), () {
       unawaited(_enqueueSave());
@@ -2784,6 +2776,7 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   Future<bool> _enqueueSave() {
+    if (_choosingLockPin) return Future.value(false);
     late final _NoteEditorSaveSnapshot snapshot;
     try {
       snapshot = _captureSaveSnapshot();
@@ -2821,6 +2814,7 @@ class _NoteEditorState extends State<NoteEditor>
       return Future<void>.error(error, stackTrace);
     }
 
+    _pendingLockPin = password;
     if (mounted) {
       setState(() => _isLockQueued = true);
     } else {
@@ -2828,12 +2822,13 @@ class _NoteEditorState extends State<NoteEditor>
     }
 
     final operation = _saveTail.then((_) async {
-      if (!await _persistSnapshot(snapshot)) {
-        throw const NoteLockException(
-          'The latest editor changes could not be saved before locking',
-        );
+      if (!await _persistSnapshot(snapshot) ||
+          (!_savedAsCopy && !_note.locked)) {
+        if (snapshot.content == _savedEditorContent || snapshot.isEmpty) {
+          _pendingLockPin = null;
+        }
+        throw const NoteLockException('The note could not be locked');
       }
-      await _note.lock(password);
     });
     _pendingLockOperation = operation;
     _saveTail = operation.then<void>(
@@ -2888,7 +2883,7 @@ class _NoteEditorState extends State<NoteEditor>
           'The latest editor changes could not be saved before removing the lock',
         );
       }
-      await _note.removeLock(password);
+      if (!_savedAsCopy) await _note.removeLock(password);
     });
     _pendingLockRemovalOperation = operation;
     _saveTail = operation.then<void>(
@@ -2915,13 +2910,11 @@ class _NoteEditorState extends State<NoteEditor>
     }
   }
 
-  /// Keeps edits to a note this device can no longer read, such as one
-  /// another device locked, as a new note. The editor then stops editing the
-  /// original, so later saves do not make further copies.
   Future<bool> _saveAsCopy(_NoteEditorSaveSnapshot snapshot) async {
-    if (_note.locked) return false;
-    // Nothing typed from here on could reach the copy, so stop editing before
-    // the first await and save what the editor holds now.
+    if (_choosingLockPin ||
+        (_note.locked && (_note.password?.isEmpty ?? true))) {
+      return false;
+    }
     _savingAsCopy = true;
     if (mounted) {
       setState(() => _controller.readOnly = true);
@@ -2932,20 +2925,35 @@ class _NoteEditorState extends State<NoteEditor>
     Note? copy;
     var saved = false;
     try {
-      attachments = await NoteEditorActionService.copyAttachments(originals);
+      if (snapshot.isEmpty && originals.isEmpty) {
+        _savedEditorContent = snapshot.content;
+        _savingAsCopy = false;
+        if (mounted) setState(() => _controller.readOnly = _cannotEdit);
+        return true;
+      }
+      final password = _note.locked ? _note.password : _pendingLockPin;
+      if (!_note.locked) {
+        attachments = password == null
+            ? await NoteEditorActionService.copyAttachments(originals)
+            : NoteEditorActionService.cloneAttachments(originals);
+      }
       copy = Note(
         title: snapshot.title,
         content: snapshot.content,
+        plainText: snapshot.plainText,
         labels: _note.labels,
         color: _note.color,
         attachments: attachments,
       );
-      saved = await copy.save() >= 0;
+      if (password == null) {
+        saved = await copy.save() >= 0;
+      } else {
+        await copy.lock(password);
+        saved = copy.id != null;
+      }
     } catch (error, stackTrace) {
       AppLogger.error('Saving edits as a new note', error, stackTrace);
     }
-    // A failure reported after the copy was stored still recovered the edits,
-    // and a copy that may be stored keeps its files.
     final stored = saved ? true : await _isStored(copy);
     _savingAsCopy = false;
     if (stored != true) {
@@ -2958,6 +2966,7 @@ class _NoteEditorState extends State<NoteEditor>
       if (mounted) setState(() => _controller.readOnly = _cannotEdit);
       return false;
     }
+    _pendingLockPin = null;
     _savedAsCopy = true;
     _savedEditorContent = snapshot.content;
     snackbar(currentAppLocalizations().noteEditsSavedAsCopy, Colors.orange);
@@ -2965,9 +2974,6 @@ class _NoteEditorState extends State<NoteEditor>
     return true;
   }
 
-  /// Whether [note] has a stored row, or null when that cannot be read. Found
-  /// by its sync identity, which a save assigns before writing and keeps when
-  /// it reports a failure, unlike the local id.
   static Future<bool?> _isStored(Note? note) async {
     final identity = note?.syncId;
     if (identity == null || identity.isEmpty) return false;
@@ -2987,16 +2993,20 @@ class _NoteEditorState extends State<NoteEditor>
 
   Future<bool> _persistSnapshot(_NoteEditorSaveSnapshot snapshot) async {
     if (_savedAsCopy) return true;
-    if (widget.deleteIfUnchanged && _initialPlainText != null) {
-      if (snapshot.plainText == _initialPlainText &&
-          _note.attachments.isEmpty) {
-        if (_note.id == null) return true;
-        try {
-          return await _note.delete() >= 0;
-        } catch (error, stackTrace) {
-          AppLogger.error('Error deleting unchanged note', error, stackTrace);
-          return false;
-        }
+    final lockPin = _pendingLockPin;
+    if (lockPin == null &&
+        !_note.locked &&
+        snapshot.content == _initialDraftContent &&
+        _note.attachments.isEmpty) {
+      if (_note.id == null || snapshot.baseContent == null) return true;
+      try {
+        final result = await _note.delete(
+          expectedDraftContent: snapshot.baseContent,
+        );
+        return result >= 0;
+      } catch (error, stackTrace) {
+        AppLogger.error('Error deleting unchanged note', error, stackTrace);
+        return false;
       }
     }
 
@@ -3004,7 +3014,7 @@ class _NoteEditorState extends State<NoteEditor>
       return true;
     }
 
-    if (_savedEditorContent == snapshot.content) {
+    if (lockPin == null && _savedEditorContent == snapshot.content) {
       return true;
     }
 
@@ -3012,23 +3022,31 @@ class _NoteEditorState extends State<NoteEditor>
       var current = snapshot;
       for (var attempt = 0; ; attempt++) {
         try {
-          final saved =
-              await _note.saveEditorSnapshot(
+          if (lockPin != null) {
+            await _note.lock(
+              lockPin,
+              edit: (
                 title: current.title,
                 content: current.content,
                 plainText: current.plainText,
-                expectedStoredContent: current.baseContent,
-              ) >=
-              0;
-          if (saved) {
-            _savedEditorContent = current.content;
-            _baseStoredContent = current.content;
-            _baseStoredTitle = current.title;
+                baseContent: current.baseContent,
+              ),
+            );
+            _pendingLockPin = null;
+          } else {
+            final result = await _note.saveEditorSnapshot(
+              title: current.title,
+              content: current.content,
+              plainText: current.plainText,
+              expectedStoredContent: current.baseContent,
+            );
+            if (result < 0) return false;
           }
-          return saved;
+          _savedEditorContent = current.content;
+          _baseStoredContent = current.content;
+          _baseStoredTitle = current.title;
+          return true;
         } on NoteEditorBaseChanged {
-          // Another device's revision landed after this editor last read the
-          // note. Merge it into the editor, then save the combined text.
           if (attempt >= 4) {
             AppLogger.log('Note ${_note.id} kept unsaved: merge unavailable');
             if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
@@ -3036,7 +3054,9 @@ class _NoteEditorState extends State<NoteEditor>
           }
           if (mounted && await _mergeStoredRevision(adoptMetadata: true)) {
             current = _captureSaveSnapshot();
-            if (_savedEditorContent == current.content) return true;
+            if (lockPin == null && _savedEditorContent == current.content) {
+              return true;
+            }
             continue;
           }
           if (!mounted) {
@@ -3045,6 +3065,9 @@ class _NoteEditorState extends State<NoteEditor>
               current = merged;
               continue;
             }
+          }
+          if (lockPin != null && _savedEditorContent == current.content) {
+            return false;
           }
           if (await _note.readStoredEditorState() == null &&
               await _saveAsCopy(current)) {
@@ -3157,14 +3180,26 @@ class _NoteEditorState extends State<NoteEditor>
   }
 
   Future<void> _editLabels() async {
+    final initial = _note.labels?.split(',').toSet() ?? <String>{};
     final selectedLabels = await labels(
       context,
       mode: Labels.labelsModeSelect,
-      initiallySelected: _note.labels?.split(',') ?? const [],
+      initiallySelected: initial.toList(),
     );
     if (selectedLabels == null || !mounted) return;
-    final joined = selectedLabels.join(',');
-    await _note.updateMetadata((note) => note.labels = joined);
+    final selected = selectedLabels.toSet();
+    final removed = initial.difference(selected);
+    final added = selected.difference(initial);
+    await _note.updateMetadata((note) {
+      final current =
+          note.labels?.split(',').where((label) => label.isNotEmpty).toSet() ??
+          <String>{};
+      note.labels =
+          (current
+                ..removeAll(removed)
+                ..addAll(added))
+              .join(',');
+    });
     if (mounted) setState(() {});
   }
 
@@ -3749,25 +3784,38 @@ class _NoteEditorState extends State<NoteEditor>
   Future<void> _setLocked(bool value) async {
     if (_cannotEditAfterRecovery) return;
     if (value) {
-      final lockedNotes = await Note.get(NoteType.locked);
-      if (!mounted) return;
-      final check = EntitlementGuard.canLockNote(
-        lockedNotes.length,
-        context.l10n,
-      );
-      if (!check.allowed) {
-        showPaywall(
-          context,
-          feature: GatedFeature.lockNote,
-          customMessage: check.denialReason,
+      if (_choosingLockPin) return;
+      _choosingLockPin = true;
+      _changeTimer?.cancel();
+      String? password;
+      try {
+        final lockedNotes = await Note.get(NoteType.locked);
+        if (!mounted) return;
+        final check = EntitlementGuard.canLockNote(
+          lockedNotes.length,
+          context.l10n,
         );
-        return;
+        if (!check.allowed) {
+          showPaywall(
+            context,
+            feature: GatedFeature.lockNote,
+            customMessage: check.denialReason,
+          );
+          return;
+        }
+        password = await showLockNoteDialog(context);
+      } finally {
+        _choosingLockPin = false;
+        if (mounted && (password == null || password.isEmpty)) {
+          _scheduleAutosave();
+        }
       }
-      final password = await showLockNoteDialog(context);
       if (password == null || password.isEmpty || !mounted) return;
       try {
         await _enqueueLock(password);
-        if (mounted) snackbar(context.l10n.noteLocked, Colors.green);
+        if (mounted && !_savedAsCopy) {
+          snackbar(context.l10n.noteLocked, Colors.green);
+        }
       } catch (error, stackTrace) {
         AppLogger.error('Failed to lock note', error, stackTrace);
         if (mounted) {
@@ -3779,7 +3827,9 @@ class _NoteEditorState extends State<NoteEditor>
       if (password == null || password.isEmpty) return;
       try {
         await _enqueueLockRemoval(password);
-        if (mounted) snackbar(context.l10n.lockRemoved, Colors.green);
+        if (mounted && !_savedAsCopy) {
+          snackbar(context.l10n.lockRemoved, Colors.green);
+        }
       } catch (error, stackTrace) {
         AppLogger.error('Failed to remove note lock', error, stackTrace);
         if (mounted) {
@@ -3915,8 +3965,6 @@ class _NoteEditorSaveSnapshot {
     this.baseTitle,
   });
 
-  /// The stored revision this text was edited from, recorded at capture so a
-  /// snapshot queued behind a merge cannot pass the newer base's check.
   _NoteEditorSaveSnapshot derivedFrom(String? content, String? title) =>
       _NoteEditorSaveSnapshot(
         this.title,
@@ -3933,5 +3981,5 @@ class _NoteEditorSaveSnapshot {
   ).trim();
 
   bool get isEmpty =>
-      title.isEmpty && noteDeltaPlainText(_delta).trim().isEmpty;
+      title.trim().isEmpty && noteDeltaPlainText(_delta).trim().isEmpty;
 }

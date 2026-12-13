@@ -19,7 +19,6 @@ class NoteImage {
     this.blurredThumbnail,
   });
 
-  /// Takes every field of [other], keeping this object for those holding it.
   void assignFrom(NoteImage other) {
     size = other.size;
     index = other.index;

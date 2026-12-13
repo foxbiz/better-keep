@@ -749,6 +749,7 @@ class RichChecklistCollectionEditorResult {
     required this.selectionStart,
     required this.selectionEnd,
     this.requiresFullRefresh = false,
+    this.unsaved = false,
   }) : bodyDelta = List.unmodifiable(_deepCopyOperations(bodyDelta)),
        replacements = List.unmodifiable(replacements);
 
@@ -760,6 +761,7 @@ class RichChecklistCollectionEditorResult {
   final int selectionStart;
   final int selectionEnd;
   final bool requiresFullRefresh;
+  final bool unsaved;
 }
 
 @immutable
@@ -777,6 +779,7 @@ class RichChecklistEditorResult {
     required this.selectionStart,
     required this.selectionEnd,
     this.requiresFullRefresh = false,
+    this.unsaved = false,
   });
 
   final String title;
@@ -791,6 +794,7 @@ class RichChecklistEditorResult {
   final int selectionStart;
   final int selectionEnd;
   final bool requiresFullRefresh;
+  final bool unsaved;
 }
 
 @immutable

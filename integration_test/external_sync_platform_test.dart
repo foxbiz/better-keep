@@ -44,7 +44,8 @@ import 'package:better_keep/models/note_table.dart';
 import 'package:better_keep/models/sketch.dart';
 import 'package:better_keep/services/sketch_preview_generator.dart';
 import 'package:better_keep/services/reminder_coordinator.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:better_keep/services/sketch_strokes_file_service.dart';
 import 'package:better_keep/services/file_system.dart';
 import 'package:better_keep/services/note_sort_service.dart';
@@ -1309,10 +1310,17 @@ Future<void> _automaticMatrix(WidgetTester tester) async {
   // Matches functions/test/support/seedAutomaticSync.cjs. All credentials and
   // encryption material here are public disposable fixtures, never app secrets.
   const uid = 'automatic-sync-qa';
-  const options = FirebaseOptions(
-    apiKey: 'fake-api-key',
-    appId: '1:123:web:automatic-sync-qa',
-    messagingSenderId: '123',
+  final platform = kIsWeb
+      ? 'web'
+      : switch (defaultTargetPlatform) {
+          TargetPlatform.iOS || TargetPlatform.macOS => 'ios',
+          TargetPlatform.android => 'android',
+          _ => 'web',
+        };
+  final options = FirebaseOptions(
+    apiKey: 'A00000000000000000000000000000000000000',
+    appId: '1:1234567890:$platform:0123456789abcdef01234567',
+    messagingSenderId: '1234567890',
     projectId: 'demo-better-keep-signals',
   );
   final apps = <FirebaseApp>[];
@@ -1347,7 +1355,7 @@ Future<void> _automaticMatrix(WidgetTester tester) async {
     final auth = FirebaseAuth.instanceFor(app: app);
     await auth.useAuthEmulator('127.0.0.1', 39099);
     final db = FirebaseFirestore.instanceFor(app: app);
-    db.useFirestoreEmulator('127.0.0.1', 38183, automaticHostMapping: false);
+    db.useFirestoreEmulator('127.0.0.1', 38183);
     db.settings = const Settings(persistenceEnabled: false);
     final signedIn = await auth.signInWithEmailAndPassword(
       email: 'automatic-sync-qa@example.test',

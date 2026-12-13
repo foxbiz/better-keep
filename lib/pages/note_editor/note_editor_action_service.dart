@@ -8,9 +8,13 @@ import 'package:uuid/uuid.dart';
 
 /// Note-level operations that must behave identically across editor routes.
 abstract final class NoteEditorActionService {
-  /// Awaited before [copyAttachments] copies anything, so tests can hold a
-  /// recovery while it is copying.
   static Future<void> Function()? beforeCopyOverride;
+
+  static List<NoteAttachment> cloneAttachments(
+    List<NoteAttachment> attachments,
+  ) => attachments
+      .map((attachment) => NoteAttachment.fromJson(attachment.toJson()))
+      .toList();
 
   static Future<Note> duplicate(Note source) async {
     final duplicate = Note(
@@ -23,9 +27,7 @@ abstract final class NoteEditorActionService {
       archived: source.archived,
       locked: false,
       readOnly: source.readOnly,
-      attachments: source.attachments
-          .map((attachment) => NoteAttachment.fromJson(attachment.toJson()))
-          .toList(),
+      attachments: cloneAttachments(source.attachments),
     );
     final password = source.password;
     if (source.locked) {
@@ -41,8 +43,6 @@ abstract final class NoteEditorActionService {
     return duplicate;
   }
 
-  /// Deletes the files [copyAttachments] made for [copies] of [originals],
-  /// when the note they were for could not be saved.
   static Future<void> discardCopiedFiles(
     List<NoteAttachment> originals,
     List<NoteAttachment> copies,
@@ -76,14 +76,12 @@ abstract final class NoteEditorActionService {
     ?attachment.sketch?.strokesFilePath,
   ].where((file) => file.isNotEmpty && !file.startsWith('http'));
 
-  /// Copies of [attachments] that keep their ids, so embeds still resolve, and
-  /// own copies of their local files, because deleting a note deletes its
-  /// files. A file that cannot be copied keeps its original path.
   static Future<List<NoteAttachment>> copyAttachments(
     List<NoteAttachment> attachments, {
     FileSystem? files,
   }) async {
     await beforeCopyOverride?.call();
+    if (attachments.isEmpty) return [];
     FileSystem? fs;
     String? directory;
     try {
@@ -125,7 +123,13 @@ abstract final class NoteEditorActionService {
         recording.src = await copied(recording.src) ?? recording.src;
       }
       final sketch = copy.sketch;
+      final source = attachment.sketch;
       if (sketch != null) {
+        if (source != null) {
+          sketch
+            ..assignFrom(source)
+            ..strokes = List.of(source.strokes);
+        }
         sketch.previewImage = await copied(sketch.previewImage);
         sketch.backgroundImage = await copied(sketch.backgroundImage);
         sketch.strokesFilePath = await copied(sketch.strokesFilePath);

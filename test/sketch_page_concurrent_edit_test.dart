@@ -100,7 +100,6 @@ void main() {
       expect(saves, expectedSaves);
     }
 
-    // Sync can move an unchanged drawing to a new file.
     await tester.runAsync(() => File(originalPath).copy(movedPath));
     sketch.assignFrom(
       SketchData(
@@ -111,9 +110,34 @@ void main() {
         strokesHydrated: true,
       ),
     );
+    Future<void> tryLeaving() async {
+      await tester.binding.handlePopRoute();
+      for (var i = 0; i < 200 && find.text('Discard').evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.text('Discard'), findsOneWidget);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.runAsync(
+      () => db.execute(
+        "CREATE TRIGGER fail_save BEFORE UPDATE ON note BEGIN SELECT RAISE(ABORT, 'failed sketch'); END",
+      ),
+    );
+    await tester.drag(find.byType(InteractiveViewer), const Offset(80, 60));
+    await tryLeaving();
+    expect(note.sketches, hasLength(1));
+    expect(sketch.strokesFilePath, movedPath);
+    expect(sketch.previewImage, previewPath);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => db.execute('DROP TRIGGER fail_save'));
     await drawAndSave(2);
     expect(note.sketches, hasLength(1));
-    expect(sketch.strokes, hasLength(2));
+    expect(sketch.strokes, hasLength(3));
     expect(sketch.strokesFilePath, isNot(anyOf(originalPath, movedPath)));
 
     final remoteStrokes = [stroke('300,300,0.5;400,400,0.5;')];
@@ -138,16 +162,27 @@ void main() {
     expect(sketch.strokes, remoteStrokes);
     final fork = note.sketches.last;
     expect(fork.strokesFilePath, isNot(anyOf(originalPath, remotePath)));
-    expect(fork.strokes, hasLength(4));
+    expect(fork.strokes, hasLength(5));
     expect(fork.previewImage, isNot(previewPath));
     expect(sketch.previewImage, previewPath);
     final stored = await tester.runAsync(() => db.query('note'));
     expect(stored!.single['attachments'], contains(fork.strokesFilePath));
+    await tester.runAsync(
+      () => db.update('note', {'locked': 1, 'content': 'remote'}),
+    );
+    await tester.drag(find.byType(InteractiveViewer), const Offset(80, 60));
+    await tryLeaving();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SketchPage), findsNothing);
+    expect(
+      (await tester.runAsync(() => db.query('note')))!.single['content'],
+      'remote',
+    );
     await tester.pumpWidget(const SizedBox());
   });
 }
 
-// Low-resolution thumbnails can be identical for distinct drawings.
 class _SamePreview extends FlutterImageCompressPlatform {
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();

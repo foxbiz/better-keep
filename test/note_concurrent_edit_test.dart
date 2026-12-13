@@ -3,17 +3,23 @@ import 'dart:convert';
 
 import 'package:better_keep/l10n/app_localization_config.dart';
 import 'package:better_keep/models/base_model.dart';
+import 'package:better_keep/models/file_sync_track.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/note_attachment.dart';
 import 'package:better_keep/models/note_image.dart';
+import 'package:better_keep/models/note_recording.dart';
 import 'package:better_keep/pages/note_editor/note_editor_action_service.dart';
 import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/models/note_table.dart';
+import 'package:better_keep/models/sketch.dart';
 import 'package:better_keep/pages/note_editor/note_editor.dart';
+import 'package:better_keep/pages/note_editor/note_editor_app_bar.dart';
 import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_replica_store.dart';
 import 'package:better_keep/services/note_content_merge.dart';
+import 'package:better_keep/services/note_lock_transaction_service.dart';
 import 'package:better_keep/state.dart';
+import 'package:better_keep/utils/encryption.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,6 +83,28 @@ String _content(String title, List<dynamic> body) =>
 
 void main() {
   group('mergeNoteDocuments', () {
+    test('a two-line edit beside a one-line edit keeps document order', () {
+      final merged = mergeNoteDocuments(
+        base: _doc(['P', 'Q', 'R']),
+        local: _doc(['P local', 'Q local', 'R']),
+        remote: _doc(['P', 'Q remote', 'R']),
+      );
+      final text = _text(merged);
+      expect(text.indexOf('P local'), lessThan(text.indexOf('Q local')));
+      expect(text.indexOf('P local'), lessThan(text.indexOf('Q remote')));
+      expect(text, endsWith('R\n'));
+    });
+
+    test('a merge without an ancestor does not duplicate moved lines', () {
+      final merged = mergeNoteDocumentsWithoutBase(
+        local: _doc(['first', 'second']),
+        remote: _doc(['second', 'first']),
+      );
+      final lines = _text(merged).split('\n')..removeLast();
+      expect(lines.where((line) => line == 'first'), hasLength(1));
+      expect(lines.where((line) => line == 'second'), hasLength(1));
+    });
+
     test(
       'adjacent paragraph edits keep their original order on either side',
       () {
@@ -424,6 +452,7 @@ void main() {
       db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
       await Note.createTable(db);
       await NoteSyncTrack.createTable(db);
+      await FileSyncTrack.createTable(db);
       await SyncReplicaStore.createTables(db);
       await SyncMutationJournal.install(db);
       AppState.db = db;
@@ -533,6 +562,128 @@ void main() {
       expect(stored['locked'], 1);
       expect(stored['content'], 'PIN-ciphertext');
     });
+
+    test('a stale pin publishes only the current locked note', () async {
+      final note = Note(
+        title: 'Note',
+        content: _content('Note', _doc(['secret'])),
+      );
+      await note.save();
+      await db.update('note', {
+        'locked': 1,
+        'content': 'PIN-ciphertext',
+        'plain_text': '',
+        'labels': 'Remote',
+        'archived': 1,
+      });
+      Note? published;
+      void listener(NoteEvent event) => published = event.note;
+      Note.on('updated', listener);
+      addTearDown(() => Note.off('updated', listener));
+      expect(await note.updateMetadata((n) => n.pinned = true), note.id);
+      final stored = (await db.query('note')).single;
+      expect(stored['content'], 'PIN-ciphertext');
+      expect(stored['archived'], 1);
+      expect(stored['labels'], 'Remote');
+      expect(stored['pinned'], 1);
+      expect(published!.locked, isTrue);
+      expect(published!.content, 'PIN-ciphertext');
+    });
+
+    test(
+      'saving a sketch preserves text and labels received while open',
+      () async {
+        final note = Note(
+          title: 'Note',
+          content: _content('Note', _doc(['base'])),
+        );
+        await note.save();
+        final remote = _content('Note', _doc(['new paragraph']));
+        await applyRemote(note.id!, remote, labels: 'Remote');
+        await note.persistSketchMutation(() async {
+          note.attachments.add(
+            NoteAttachment.sketch(SketchData(strokesFilePath: '/s.json')),
+          );
+        });
+        final stored = (await db.query('note')).single;
+        expect(stored['content'], remote);
+        expect(stored['labels'], 'Remote');
+        expect(stored['attachments'], contains('/s.json'));
+      },
+    );
+
+    test(
+      'clearing rechecks the sketch after the stored drawing changes',
+      () async {
+        final sketch = SketchData(strokesFilePath: '/old.json');
+        final note = Note(
+          title: 'Draft',
+          attachments: [NoteAttachment.sketch(sketch)..id = 'drawing'],
+        );
+        await note.save();
+        final remote = NoteAttachment.sketch(
+          SketchData(strokesFilePath: '/new.json'),
+        )..id = 'drawing';
+        await db.update('note', {
+          'attachments': jsonEncode([remote.toJson()]),
+        });
+        final removed = await note.removeSketchIfCurrent(
+          sketch,
+          () async => sketch.strokesFilePath == '/old.json',
+        );
+        expect(removed, isNull);
+        expect(sketch.strokesFilePath, '/new.json');
+        expect(
+          (await db.query('note')).single['attachments'],
+          contains('/new.json'),
+        );
+      },
+    );
+
+    test('renaming a recording keeps a remote transcript and text', () async {
+      final recording = NoteRecording(src: '/voice.m4a');
+      final note = Note(
+        title: 'Note',
+        attachments: [NoteAttachment.audio(recording)],
+      );
+      await note.save();
+      final remoteText = _content('Note', _doc(['remote']));
+      final remote = NoteRecording(
+        src: recording.src,
+        transcript: 'transcribed',
+      );
+      await db.update('note', {
+        'content': remoteText,
+        'attachments': jsonEncode([NoteAttachment.audio(remote).toJson()]),
+      });
+      await note.updateRecording(
+        NoteRecording(src: recording.src, title: 'Renamed'),
+      );
+      final saved = (await Note.findById(note.id!))!;
+      expect(saved.content, remoteText);
+      expect(saved.recordings.single.title, 'Renamed');
+      expect(saved.recordings.single.transcript, 'transcribed');
+    });
+
+    test(
+      'draft cleanup never deletes remote changes or a reused local id',
+      () async {
+        final draft = _content('Tasks', _doc(['']));
+        final note = Note(title: 'Tasks', content: draft);
+        await note.save();
+        final fresh = _content('Tasks', _doc(['remote task']));
+        await db.update('note', {'content': fresh});
+        expect(await note.delete(expectedDraftContent: draft), 0);
+        expect((await db.query('note')).single['content'], fresh);
+        await db.update('note', {'content': draft, 'sync_id': 'replacement'});
+        expect(await note.delete(expectedDraftContent: draft), 0);
+        expect(await note.updateMetadata((n) => n.pinned = true), -1);
+        expect(await note.save(), -1);
+        final row = (await db.query('note')).single;
+        expect(row['sync_id'], 'replacement');
+        expect(row['pinned'], 0);
+      },
+    );
 
     test('a plain save never undoes a lock made elsewhere', () async {
       final note = Note(title: 'Note', content: _content('Note', _doc(['a'])));
@@ -859,6 +1010,65 @@ void main() {
       await tester.pump();
     });
 
+    testWidgets(
+      'locking during a remote lock writes only PIN-protected edits',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        Note.lockFileOperationsOverride = _NoAttachments();
+        addTearDown(() => Note.lockFileOperationsOverride = null);
+        final note = Note(
+          title: 'Log',
+          content: _content('Log', _doc(['base'])),
+        );
+        await tester.runAsync(() => note.save());
+        await tester.pumpWidget(host(note));
+        await settle(tester, () => false, rounds: 20);
+        editorController(tester).replaceText(0, 0, 'private ', null);
+        tester
+            .widget<NoteEditorOverflowMenu>(find.byType(NoteEditorOverflowMenu))
+            .onLockedChanged!(true);
+        await settle(
+          tester,
+          () => find.byType(TextFormField).evaluate().length == 2,
+        );
+        final original = note.content;
+        String? beforeLock;
+        Note.lockBeforeCommitOverride = (candidate) async {
+          if (!identical(candidate, note)) return;
+          beforeLock = (await db.query('note')).single['content'] as String?;
+          await db.update('note', {'locked': 1, 'content': 'remote'});
+        };
+        addTearDown(() => Note.lockBeforeCommitOverride = null);
+        await tester.pump(const Duration(seconds: 2));
+        await tester.enterText(find.byType(TextFormField).first, '2468');
+        await tester.enterText(find.byType(TextFormField).last, '2468');
+        await tester.tap(find.widgetWithText(ElevatedButton, 'Lock'));
+        final rows = <Map<String, Object?>>[];
+        for (var i = 0; i < 40 && rows.length < 2; i++) {
+          await settle(tester, () => false, rounds: 5);
+          rows
+            ..clear()
+            ..addAll(
+              (await tester.runAsync(() => db.query('note', orderBy: 'id')))!,
+            );
+        }
+        expect(rows, hasLength(2));
+        expect(beforeLock, original);
+        expect(rows.first['content'], 'remote');
+        expect(rows.last['locked'], 1);
+        expect(rows.last['plain_text'], isNot(contains('private')));
+        expect(
+          await tester.runAsync(
+            () => decrypt(rows.last['content'] as String, '2468'),
+          ),
+          contains('private base'),
+        );
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
     testWidgets('edits to a note locked elsewhere are kept as a new note', (
       tester,
     ) async {
@@ -1110,4 +1320,16 @@ void main() {
       await tester.pump();
     });
   });
+}
+
+class _NoAttachments implements NoteLockFileOperations {
+  @override
+  String Function() get newId =>
+      () => 'test-lock';
+  @override
+  NoteLockDocumentDirectory get documentDirectory =>
+      () async => '/unused';
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('No attachments');
 }

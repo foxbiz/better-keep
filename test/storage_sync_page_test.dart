@@ -20,6 +20,7 @@ import 'package:better_keep/services/external_sync/sync_provider_adapter.dart';
 import 'package:better_keep/services/external_sync/sync_scheduler.dart';
 import 'package:better_keep/services/external_sync/sync_status_store.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:better_keep/services/firebase_sync_preference.dart';
 import 'package:better_keep/services/external_sync/nextcloud_login_flow.dart';
@@ -1325,12 +1326,17 @@ void main() {
         ),
         findsOneWidget,
       );
-      await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
-      await tester.pumpAndSettle();
-      expect(connections.calls, [
-        'prepare:google_drive',
-        'authorize:google_drive',
-      ]);
+      if (!kIsWeb) {
+        await connections.prepareOAuth('google_drive');
+        await tester.pumpAndSettle();
+        final label = tester.renderObject<RenderBox>(
+          find.text('Continue in browser'),
+        );
+        expect(
+          label.size.width,
+          closeTo(label.getMaxIntrinsicWidth(double.infinity), 0.1),
+        );
+      }
       connections.busy = true;
       connections.notifyListeners();
       await tester.pump();
@@ -1355,7 +1361,6 @@ void main() {
   testWidgets('Dropbox opens authorization on the first Connect click', (
     tester,
   ) async {
-    connections.authorizeCompletes = true;
     await mount(tester);
     await tester.pumpAndSettle();
     await tester.ensureVisible(card('dropbox'));
@@ -1439,7 +1444,6 @@ void main() {
       findsOneWidget,
     );
     connections.failAuthorization = false;
-    connections.authorizeCompletes = true;
     await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
     await tester.pumpAndSettle();
     expect(connections.calls.last, 'authorize:dropbox');
@@ -1447,20 +1451,107 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
   }, skip: !kIsWeb);
 
-  testWidgets('Google Drive offers direct consent on this platform', (
+  testWidgets('Drive keeps shared setup guidance after a rejected grant', (
     tester,
   ) async {
+    connections.failAuthorization = true;
+    connections.authorizationFailure =
+        SyncProviderFailureKind.sharedSetupRequired;
     await mount(tester);
     await tester.pumpAndSettle();
+    await tester.ensureVisible(card('google_drive'));
     await tester.tap(card('google_drive'));
     await tester.pumpAndSettle();
-    expect(find.widgetWithText(FilledButton, 'Connect'), findsOneWidget);
+    final l10n = lookupAppLocalizations(const Locale('en'));
+    Finder inDialog(String text) => find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text(text),
+    );
+    expect(inDialog(l10n.externalSyncNativeSetupPrompt), findsNothing);
     await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
     await tester.pumpAndSettle();
     expect(connections.calls, [
       'prepare:google_drive',
       'authorize:google_drive',
     ]);
+    expect(inDialog(l10n.externalSyncNativeSetupPrompt), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.tap(card('google_drive'));
+    await tester.pumpAndSettle();
+    expect(inDialog(l10n.externalSyncNativeSetupPrompt), findsOneWidget);
+  }, skip: kIsWeb);
+
+  testWidgets('Drive keeps the title and Connect on one line at large text', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await mount(tester, textScale: 2);
+    await tester.pumpAndSettle();
+    await tester.tap(card('google_drive'));
+    await tester.pumpAndSettle();
+    final title = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text('Google Drive'),
+    );
+    final label = tester.renderObject<RenderParagraph>(title);
+    expect(label.maxLines, 1);
+    expect(label.overflow, TextOverflow.ellipsis);
+    expect(label.didExceedMaxLines, isTrue);
+    final info = find.byKey(const ValueKey('storage-connection-info'));
+    expect(
+      tester.getTopRight(title).dx,
+      lessThanOrEqualTo(tester.getTopLeft(info).dx + 0.1),
+    );
+    final connect = find.widgetWithText(FilledButton, 'Connect');
+    final buttonLabel = tester.renderObject<RenderParagraph>(
+      find.descendant(of: connect, matching: find.text('Connect')),
+    );
+    expect(
+      buttonLabel.size.width,
+      closeTo(buttonLabel.getMaxIntrinsicWidth(double.infinity), 0.1),
+    );
+    expect(buttonLabel.didExceedMaxLines, isFalse);
+    await tester.tap(connect);
+    await tester.pumpAndSettle();
+    expect(connections.calls, [
+      'prepare:google_drive',
+      'authorize:google_drive',
+    ]);
+  });
+
+  testWidgets('closing Drive consent leaves a saved connection unselected', (
+    tester,
+  ) async {
+    connections.values['google_drive'] = _connection('google_drive');
+    connections.failures['google_drive'] =
+        SyncProviderFailureKind.reconnectRequired;
+    connections.cancelAuthorization = true;
+    await mount(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(card('google_drive'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+    await tester.pumpAndSettle();
+    expect(connections.calls.last, 'authorize:google_drive');
+    expect(selection.selectedProvider, 'firebase');
+    expect(selectionWrites, isEmpty);
+    expect(find.widgetWithText(FilledButton, 'Connect'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    if (!kIsWeb) {
+      expect(connections.browserRetries, isEmpty);
+      await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+      await tester.pumpAndSettle();
+      expect(connections.browserRetries, ['google_drive']);
+    }
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    await tester.tap(card('google_drive'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(FilledButton, 'Connect'), findsOneWidget);
+    expect(selectionWrites, isEmpty);
   });
 
   testWidgets('legacy grants offer direct authorization', (tester) async {
@@ -1509,13 +1600,16 @@ void main() {
   testWidgets(
     'successful consent closes the dialog and selects only the new provider',
     (tester) async {
-      connections.authorizeCompletes = true;
       await mount(tester);
       await tester.pumpAndSettle();
       await tester.tap(card('google_drive'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
       await tester.pumpAndSettle();
+      expect(connections.calls, [
+        'prepare:google_drive',
+        'authorize:google_drive',
+      ]);
       expect(find.byType(AlertDialog), findsNothing);
       expect(selection.selectedProvider, 'google_drive');
       expect(selection.allowsCurrentAccount, false);
@@ -1536,7 +1630,6 @@ void main() {
     testWidgets('$provider never returns to Connect while success dismisses', (
       tester,
     ) async {
-      connections.authorizeCompletes = true;
       selectionGate = Completer<void>();
       await mount(tester);
       await tester.pumpAndSettle();
@@ -1576,8 +1669,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(card('google_drive'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
-    await tester.pumpAndSettle();
+    if (!kIsWeb) {
+      await connections.prepareOAuth('google_drive');
+      await tester.pumpAndSettle();
+    }
     await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
     await tester.pumpAndSettle();
     expect(
@@ -1587,18 +1682,31 @@ void main() {
     expect(selection.selectedProvider, 'firebase');
   });
 
-  testWidgets('disconnect is in the menu and requires confirmation', (
+  testWidgets('disconnect identifies the provider at large text', (
     tester,
   ) async {
-    connections.values['dropbox'] = _connection('dropbox');
-    await mount(tester);
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    connections.values['google_drive'] = _connection('google_drive');
+    await mount(tester, textScale: 2);
     await tester.pumpAndSettle();
-    await menu(tester, 'dropbox', 'Disconnect');
-    expect(find.text('Disconnect Dropbox?'), findsOneWidget);
+    await menu(tester, 'google_drive', 'Disconnect');
+    final provider = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text('Google Drive'),
+    );
+    expect(
+      tester.renderObject<RenderParagraph>(provider).didExceedMaxLines,
+      isFalse,
+    );
+    expect(
+      tester.getBottomLeft(provider).dy,
+      lessThan(tester.getTopLeft(find.widgetWithText(TextButton, 'Cancel')).dy),
+    );
     expect(connections.calls, isEmpty);
     await tester.tap(find.widgetWithText(TextButton, 'Disconnect'));
     await tester.pumpAndSettle();
-    expect(connections.calls, ['disconnect:dropbox']);
+    expect(connections.calls, ['disconnect:google_drive']);
     expect(
       find.textContaining('Access revocation could not be confirmed'),
       findsOneWidget,
@@ -1888,9 +1996,13 @@ class _Connections extends ChangeNotifier
   StorageDavAccess? nextcloud, webdav;
   bool cancelled = true;
   bool busy = false;
-  bool authorizeCompletes = false;
+  bool cancelAuthorization = false;
   bool failAuthorization = false;
+  SyncProviderFailureKind authorizationFailure =
+      SyncProviderFailureKind.reconnectRequired;
   final failures = <String, SyncProviderFailureKind>{};
+  final authorizationFailures = <String, SyncProviderFailureKind>{};
+  final browserRetries = <String>[];
   bool failNextcloud = false;
   Completer<void>? clearGate;
   bool failClear = false;
@@ -1921,6 +2033,9 @@ class _Connections extends ChangeNotifier
   Map<String, StorageConnectionAction> get actions => states;
   @override
   Map<String, SyncProviderFailureKind> get errors => failures;
+  @override
+  SyncProviderFailureKind? authorizationError(String provider) =>
+      authorizationFailures[provider];
   @override
   SyncProviderFailureKind? get metadataFailure => null;
   @override
@@ -2019,28 +2134,34 @@ class _Connections extends ChangeNotifier
   }
 
   @override
-  Future<void> prepareOAuth(String provider) async {
+  Future<void> prepareOAuth(
+    String provider, {
+    bool useDefaultBrowser = false,
+  }) async {
     calls.add('prepare:$provider');
-    failures.remove(provider);
+    if (useDefaultBrowser) browserRetries.add(provider);
+    authorizationFailures.remove(provider);
     states[provider] = StorageConnectionAction.awaitingConsent;
     notifyListeners();
   }
 
   @override
-  Future<void> authorizeOAuth(String provider) async {
+  Future<bool> authorizeOAuth(String provider) async {
     calls.add('authorize:$provider');
-    if (failAuthorization) {
-      failures[provider] = SyncProviderFailureKind.reconnectRequired;
-      notifyListeners();
-      throw const SyncProviderFailure(
-        SyncProviderFailureKind.reconnectRequired,
-      );
-    }
-    if (authorizeCompletes) {
+    if (cancelAuthorization) {
       states.remove(provider);
-      values[provider] = _connection(provider);
       notifyListeners();
+      return false;
     }
+    if (failAuthorization) {
+      authorizationFailures[provider] = authorizationFailure;
+      notifyListeners();
+      throw SyncProviderFailure(authorizationFailure);
+    }
+    states.remove(provider);
+    values[provider] = _connection(provider);
+    notifyListeners();
+    return true;
   }
 
   @override

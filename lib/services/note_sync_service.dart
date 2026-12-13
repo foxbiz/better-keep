@@ -2244,7 +2244,11 @@ class NoteSyncService {
             throw StateError('Note version does not match local content');
           }
           await NoteSyncBase.captured(txn, logical, row);
-          return (row: row, version: logical);
+          return (
+            row: row,
+            version: logical,
+            base: await NoteSyncBase.read(txn, logical.entityId),
+          );
         });
         if (captured == null) {
           requireCloudOperation();
@@ -2292,7 +2296,7 @@ class NoteSyncService {
         }
         _ensureUMKAvailable(umk);
         if (sync.remoteId == null) await sync.claimRemoteId(version.entityId);
-        final base = await NoteSyncBase.read(AppState.db, version.entityId);
+        final base = captured.base;
         // The read and final replacement share a Firestore transaction. A newer
         // remote edit arriving during media upload cannot be overwritten.
         final remoteWinner = await FirebaseSyncMigration.retry(
@@ -3345,7 +3349,6 @@ class NoteSyncService {
       incoming: updatedNoteData,
       commitAttachments: downloads.commitMappings,
       incomingVersion: incomingVersion,
-      resolveConflict: conflict != null,
       onMerged: () => unawaited(sync()),
     );
     downloads.committed = committed == RemoteNoteCommitResult.applied;

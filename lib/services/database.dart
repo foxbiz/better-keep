@@ -67,7 +67,8 @@ Future<Database> initDatabase({bool detectDataLoss = false}) async {
     version: databaseVersion,
   );
 
-  await SyncMutationJournal.restoreLostNoteIdentities(db);
+  await NoteSyncBase.initialize(db);
+  await db.transaction(SyncMutationJournal.restoreLostNoteIdentities);
   AppState.db = db;
   return db;
 }

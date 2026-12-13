@@ -1,7 +1,7 @@
 name: better_keep
 description: 'Notes app with enhanced features'
 publish_to: 'none'
-version: 1.5.2+121
+version: 1.5.2+122
 
 environment:
   sdk: ^3.13.0

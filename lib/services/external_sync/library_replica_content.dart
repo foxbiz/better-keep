@@ -45,8 +45,6 @@ class SyncAppliedChange {
   final String event;
   final Map<String, Object?>? row;
 
-  /// The new local edit that merged a concurrent local edit into [revision],
-  /// which is then the local note's current revision instead of [revision].
   final SyncVersion? merged;
 }
 
@@ -377,11 +375,21 @@ class LibraryReplicaContent
           revision.kind,
           revision.entityId,
         );
-        final resolving = conflict != null && await conflict.isCurrent(txn);
-        if (conflict != null && !resolving) {
+        if (conflict != null && !await conflict.isCurrent(txn)) {
           throw const SyncLocalMutationPending();
         }
-        if (!resolving && local != null && local.compareTo(revision) > 0) {
+        final currentConflict =
+            conflict ??
+            (local == null
+                ? null
+                : await NoteSyncBase.detect(
+                    txn,
+                    revision,
+                    incomingParent: revision.parentRevisionId,
+                  ));
+        if (currentConflict == null &&
+            local != null &&
+            local.compareTo(revision) > 0) {
           throw const SyncLocalMutationPending();
         }
         final table = _table(revision.kind);
@@ -398,7 +406,8 @@ class LibraryReplicaContent
             : existing.isNotEmpty
             ? existing.single['id'].toString()
             : await _allocateId(txn, table, local);
-        final keepLocal = resolving && revision.deleted && existing.isNotEmpty;
+        final keepLocal =
+            currentConflict != null && revision.deleted && existing.isNotEmpty;
         await SyncMutationJournal.withoutCapture(txn, () async {
           if (keepLocal) {
           } else if (revision.deleted) {
@@ -468,18 +477,18 @@ class LibraryReplicaContent
             await _queueFirebase(txn, revision, int.parse(localId));
           }
         });
-        final resolved = !resolving
+        final resolved = currentConflict == null
             ? null
             : keepLocal
             ? await NoteSyncConflictResolver.keepLocal(
                 txn,
                 localRow: existing.single,
                 localId: int.parse(localId),
-                after: conflict.local,
+                after: currentConflict.local,
               )
             : await NoteSyncConflictResolver.resolve(
                 txn,
-                conflict: conflict,
+                conflict: currentConflict,
                 incoming: revision,
                 localRow: existing.firstOrNull,
                 localId: int.parse(localId),

@@ -1,6 +1,7 @@
+import 'package:better_keep/services/external_sync/storage_authorization.dart';
 import 'package:better_keep/services/external_sync/storage_authorization_native.dart';
-import 'package:better_keep/services/external_sync/storage_authorization_types.dart';
 import 'package:better_keep/services/external_sync/sync_provider_adapter.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 
@@ -39,6 +40,58 @@ class AuthorizationSdk extends GoogleSignInPlatform {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets(
+    'Drive can retry with the default browser and a fresh PKCE request',
+    (tester) async {
+      final client = StorageAuthorizationClient(
+        exchangeCall: (name, _) async {
+          expect(name, 'prepareStorageTokenExchange');
+          return {
+            'clientId': 'test-client',
+            'redirectUri': 'https://example.test/oauth/storage/callback',
+          };
+        },
+      );
+      addTearDown(client.dispose);
+      final browsers = <Object?>[];
+      final challenges = <String>{};
+      const channel = MethodChannel('flutter_web_auth_2');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        if (call.method == 'cleanUpDanglingCalls') return null;
+        expect(call.method, 'authenticate');
+        final options = call.arguments['options'] as Map;
+        browsers.add(options['customTabsPackageOrder']);
+        expect(options['preferEphemeral'], isFalse);
+        expect(call.arguments['callbackUrlScheme'], 'betterkeep-storage');
+        final uri = Uri.parse(call.arguments['url']);
+        expect(uri.host, 'accounts.google.com');
+        expect(uri.queryParameters['prompt'], 'select_account consent');
+        expect(uri.queryParameters['access_type'], 'offline');
+        expect(uri.queryParameters['code_challenge_method'], 'S256');
+        challenges.add(uri.queryParameters['code_challenge']!);
+        throw PlatformException(code: 'CANCELED');
+      });
+      for (final retry in [false, true]) {
+        final flow = await client.prepare(
+          'google_drive',
+          useDefaultBrowser: retry,
+        );
+        await expectLater(
+          flow.authorize(),
+          throwsA(isA<StorageAuthorizationCancelled>()),
+        );
+      }
+      expect(browsers, [
+        ['com.android.chrome'],
+        null,
+      ]);
+      expect(challenges, hasLength(2));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
   test('Android uses authorization only and pins silent renewal to the Drive owner', () async {
     final old = GoogleSignInPlatform.instance;
     final sdk = AuthorizationSdk();

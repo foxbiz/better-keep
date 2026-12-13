@@ -102,8 +102,6 @@ class SyncReplicaStore {
     return true;
   }
 
-  /// Applies a revision made concurrently with the current, unpublished local
-  /// revision, which the caller then merges into a new local edit.
   Future<bool> acceptConflicting(Transaction txn, SyncRevision incoming) async {
     final existing = await current(txn, incoming.kind, incoming.entityId);
     if (existing == null ||

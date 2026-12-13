@@ -107,6 +107,43 @@ void main() {
   tearDown(() => db.close());
 
   group('base tracking', () {
+    test('the first upload snapshots exactly the revision sent', () async {
+      await db.delete(NoteSyncBase.table);
+      final first = await capture();
+      expect(await NoteSyncBase.read(db, 'note-id'), isNull);
+      await edit({'title': 'Edited during upload'});
+      await db.transaction(
+        (txn) => NoteSyncBase.published(txn, first, parentRevisionId: null),
+      );
+      final base = (await NoteSyncBase.read(db, 'note-id'))!;
+      expect(base.snapshot!['title'], 'Note');
+      expect(base.ownParentId, isNull);
+    });
+
+    test('a rolled back schema upgrade is retried', () async {
+      final legacy = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      addTearDown(legacy.close);
+      await legacy.execute(
+        'CREATE TABLE note_sync_base (entity_id TEXT, locked INTEGER, snapshot INTEGER, ${NoteSyncBase.snapshotFields.where((f) => f != 'locked').join(', ')})',
+      );
+      await expectLater(
+        legacy.transaction((txn) async {
+          await NoteSyncBase.read(txn, 'note-id');
+          throw StateError('rollback');
+        }),
+        throwsStateError,
+      );
+      await NoteSyncBase.read(legacy, 'note-id');
+      final fields = await legacy.rawQuery('PRAGMA table_info(note_sync_base)');
+      expect(
+        fields.map((f) => f['name']),
+        containsAll(['sent', 'parent_snapshot']),
+      );
+    });
+
     test('received revisions become the base without a snapshot', () async {
       final base = (await NoteSyncBase.read(db, 'note-id'))!;
       expect(base.revisionId, 'shared');
@@ -151,6 +188,33 @@ void main() {
       },
     );
 
+    test('an edit published after a newer capture keeps its fields', () async {
+      await edit({'title': 'First'});
+      final first = await capture();
+      await edit({'title': 'Second'});
+      await capture();
+      await publish(first);
+      final base = (await NoteSyncBase.read(db, 'note-id'))!;
+      expect(base.revisionId, first.revisionId);
+      expect(base.snapshot!['title'], 'First');
+    });
+
+    test(
+      'an edit whose captured fields were dropped keeps the parent snapshot',
+      () async {
+        await edit({'title': 'First'});
+        final first = await capture();
+        for (var i = 0; i < 4; i++) {
+          await edit({'title': 'Later $i'});
+          await capture();
+        }
+        await publish(first);
+        final base = (await NoteSyncBase.read(db, 'note-id'))!;
+        expect(base.revisionId, first.revisionId);
+        expect(base.snapshot!['title'], 'Note');
+      },
+    );
+
     test('publishing from a stale parent leaves the base alone', () async {
       await edit({'title': 'Edited'});
       await db.transaction(
@@ -185,6 +249,16 @@ void main() {
           (entry as Map)['fields'],
       ], everyElement(isNull));
     }
+
+    test('a remote lock clears earlier upload content', () async {
+      await edit({'title': 'private edit'});
+      await capture();
+      await receive(version('locked', 1 << 52), {
+        'locked': 1,
+        'content': 'PIN-ciphertext',
+      });
+      expectNoKeptContent(await stored());
+    });
 
     test('locking forgets the content kept for merges', () async {
       await edit({
@@ -528,7 +602,6 @@ void main() {
       final track = await db.query('sync_track');
       final note = await Note.fromJsonAsync(expected);
       var merged = false;
-      final conflict = await NoteSyncBase.detect(db, incoming);
       final result = await note.applyRemoteIfUnchanged(
         database: db,
         expectedRow: expected,
@@ -544,7 +617,6 @@ void main() {
         },
         commitAttachments: (_) async => true,
         incomingVersion: incoming,
-        resolveConflict: conflict != null,
         onMerged: () => merged = true,
       );
       return (result, merged);
@@ -671,6 +743,55 @@ void main() {
     ];
 
     test(
+      'sibling edits kept over a deletion retain both notes and media',
+      () async {
+        final original = await row();
+        await edit({
+          'content': content(['Local']),
+          'attachments': images([('/local.jpg', 'local')]),
+        });
+        final local = await journal();
+        final saved = await row();
+        final deletion = version(
+          'gone',
+          local.modifiedAtMicros + 1,
+          deleted: true,
+        );
+        await receive(deletion, {});
+        await db.transaction(
+          (txn) => NoteSyncConflictResolver.keepLocal(
+            txn,
+            localRow: saved,
+            localId: 1,
+            after: local,
+          ),
+        );
+        final revived = await capture();
+        await publish(revived, 'gone');
+        final sibling = (await NoteSyncBase.detect(
+          db,
+          version('other', revived.modifiedAtMicros + 1),
+          incomingParent: 'gone',
+        ))!;
+        expect(sibling.ancestor, isNull);
+        final merged = (await NoteSyncConflictResolver.mergeRows(
+          ancestor: sibling.ancestor,
+          local: await row(),
+          incoming: {
+            ...original,
+            'content': content(['Remote']),
+            'attachments': images([('/remote.jpg', 'remote')]),
+          },
+        ))!;
+        expect(lines(merged.row['content']), containsAll(['Local', 'Remote']));
+        expect(
+          modifiedOf(merged.row['attachments']),
+          containsAll(['local', 'remote']),
+        );
+      },
+    );
+
+    test(
       'an image stored at another path on each device stays single',
       () async {
         final merged = (await NoteSyncConflictResolver.mergeRows(
@@ -749,6 +870,36 @@ void main() {
           jsonDecode(merged.row['attachments'] as String) as List<dynamic>;
       expect(result, hasLength(2));
       expect((result.first as Map)['data']['strokesFilePath'], edited);
+    });
+
+    test('look-alike sketches without ids are both kept', () async {
+      String sketches(List<String> paths) => jsonEncode([
+        for (final path in paths)
+          {
+            'type': 'sketch',
+            'data': {'strokesFilePath': path, 'aspectRatio': 1.0},
+          },
+      ]);
+      final merged = (await NoteSyncConflictResolver.mergeRows(
+        ancestor: note({
+          'attachments': sketches(['/one.json', '/two.json']),
+        }),
+        local: note({
+          'attachments': sketches(['/one.json', '/two.json']),
+          'content': content(['Local']),
+        }),
+        incoming: note({
+          'attachments': sketches(['/one.json', '/two.json']),
+          'title': 'Remote',
+        }),
+      ))!;
+      expect(
+        [
+          for (final item in jsonDecode(merged.row['attachments'] as String))
+            (item as Map)['data']['strokesFilePath'],
+        ],
+        ['/one.json', '/two.json'],
+      );
     });
 
     test('an attachment edited on one side outlives its removal', () async {

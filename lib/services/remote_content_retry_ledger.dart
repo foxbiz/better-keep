@@ -39,8 +39,6 @@ class RemoteContentRetryEntry {
       category == RemoteNoteFailureCategory.localApply &&
       errorCode == 'local-attachment-unavailable';
 
-  /// The local note changed while this revision was applied. Nothing waits
-  /// for a dependency: the next attempt compares against the current note.
   bool get isLocalChangeRace =>
       category == RemoteNoteFailureCategory.localApply &&
       errorCode == 'local-note-changed';

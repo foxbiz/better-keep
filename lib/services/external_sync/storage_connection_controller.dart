@@ -184,6 +184,7 @@ class StorageConnectionController extends ChangeNotifier {
   final _sessions = <String, StorageProviderSession>{};
   final _actions = <String, StorageConnectionAction>{};
   final _errors = <String, SyncProviderFailureKind>{};
+  final _authorizationErrors = <String, SyncProviderFailureKind>{};
   final _authorizations = <String, _StorageAuthorization>{};
   final _busy = <String>{};
   final _awaitingMetadata = <String>{};
@@ -217,6 +218,8 @@ class StorageConnectionController extends ChangeNotifier {
   Map<String, StorageConnectionAction> get actions =>
       Map.unmodifiable(_actions);
   Map<String, SyncProviderFailureKind> get errors => Map.unmodifiable(_errors);
+  SyncProviderFailureKind? authorizationError(String provider) =>
+      _authorizationErrors[provider];
   bool isBusy(String provider) => _busy.contains(provider);
   bool canCancelOAuth(String provider) => _authorizations.containsKey(provider);
   bool isLocallyStopped(String provider) => _localStops.containsKey(provider);
@@ -257,12 +260,14 @@ class StorageConnectionController extends ChangeNotifier {
       final data = values[provider];
       if (data == null) {
         if (_awaitingMetadata.contains(provider)) continue;
-        _connections.remove(provider);
+        final removed = _connections.remove(provider);
         _clearOperations.remove(provider);
         _clearOtpRetryAt.remove(provider);
         _invalidMetadata.remove(provider);
-        if (_errors[provider] == SyncProviderFailureKind.corruptData) {
+        if (removed != null ||
+            _errors[provider] == SyncProviderFailureKind.corruptData) {
           _errors.remove(provider);
+          _authorizationErrors.remove(provider);
         }
         _sessions.remove(provider)?.dispose();
         continue;
@@ -271,6 +276,7 @@ class StorageConnectionController extends ChangeNotifier {
         _adopt(provider, data, fromStream: true);
       } catch (_) {
         _invalidMetadata.add(provider);
+        _authorizationErrors.remove(provider);
         _errors[provider] = SyncProviderFailureKind.corruptData;
         _sessions.remove(provider)?.dispose();
       }
@@ -310,6 +316,7 @@ class StorageConnectionController extends ChangeNotifier {
         current == null ||
         !current.hasSameSession(next)) {
       _errors.remove(provider);
+      _authorizationErrors.remove(provider);
     }
     if (current != null &&
         (current.generation != next.generation ||
@@ -374,23 +381,36 @@ class StorageConnectionController extends ChangeNotifier {
     }
     _busy.add(provider);
     _actions[provider] = action;
-    _errors.remove(provider);
+    _authorizationErrors.remove(provider);
+    final previousError = _errors[provider];
+    final needsReconnect =
+        _connections[provider]?.hasEncryptedCredentials == true &&
+        (previousError == SyncProviderFailureKind.reconnectRequired ||
+            previousError == SyncProviderFailureKind.sharedSetupRequired);
+    if (!needsReconnect) _errors.remove(provider);
     _reconcile(provider);
     notifyListeners();
     try {
       final result = await operation();
       _guard();
+      if (needsReconnect &&
+          action != StorageConnectionAction.preparing &&
+          _errors[provider] == previousError) {
+        _errors.remove(provider);
+      }
       return result;
     } catch (error) {
-      if (error is _StorageAuthorizationCancelled) rethrow;
+      if (error is StorageAuthorizationCancelled) rethrow;
       if (!_active) throw StateError('Storage account session has ended');
       final failure = _failure(error);
-      // OTP feedback belongs to the cleanup flow, not provider connection health.
-      if (failure is! StorageClearCodeRejected &&
+      if (action == StorageConnectionAction.preparing ||
+          action == StorageConnectionAction.authorizing) {
+        _authorizationErrors[provider] = failure.kind;
+      } else if (failure is! StorageClearCodeRejected &&
           failure is! StorageClearVerificationRequired &&
           (action != StorageConnectionAction.clearing ||
               _connections[provider]?.state == 'clearing')) {
-        _errors[provider] = failure.kind;
+        _errors.putIfAbsent(provider, () => failure.kind);
       }
       throw failure;
     } finally {
@@ -418,7 +438,7 @@ class StorageConnectionController extends ChangeNotifier {
 
   void _guardAuthorization(_StorageAuthorization flow) {
     _guard();
-    if (flow.cancelRequested) throw const _StorageAuthorizationCancelled();
+    if (flow.cancelRequested) throw const StorageAuthorizationCancelled();
     if (!flow.expiresAt.isAfter(now())) storageConsentRequired();
   }
 
@@ -451,27 +471,32 @@ class StorageConnectionController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> prepareOAuth(String provider) =>
-      _perform(provider, StorageConnectionAction.preparing, () async {
-        if (['nextcloud', 'webdav'].contains(provider)) {
-          throw const FormatException();
-        }
-        final previous = _authorizations.remove(provider);
-        await previous?.authorization.cancel();
-        final expectedConnection = _connections[provider];
-        final prepared = await authorization.prepare(provider);
-        if (!_active) {
-          await prepared.cancel();
-          _guard();
-        }
-        _authorizations[provider] = _StorageAuthorization(
-          prepared,
-          now().add(const Duration(minutes: 10)),
-          expectedConnection: expectedConnection,
-        );
-      });
+  Future<void> prepareOAuth(
+    String provider, {
+    bool useDefaultBrowser = false,
+  }) => _perform(provider, StorageConnectionAction.preparing, () async {
+    if (['nextcloud', 'webdav'].contains(provider)) {
+      throw const FormatException();
+    }
+    final previous = _authorizations.remove(provider);
+    await previous?.authorization.cancel();
+    final expectedConnection = _connections[provider];
+    final prepared = await authorization.prepare(
+      provider,
+      useDefaultBrowser: useDefaultBrowser,
+    );
+    if (!_active) {
+      await prepared.cancel();
+      _guard();
+    }
+    _authorizations[provider] = _StorageAuthorization(
+      prepared,
+      now().add(const Duration(minutes: 10)),
+      expectedConnection: expectedConnection,
+    );
+  });
 
-  Future<void> authorizeOAuth(String provider) async {
+  Future<bool> authorizeOAuth(String provider) async {
     _StorageAuthorization? ownedFlow;
     try {
       await _perform(provider, StorageConnectionAction.authorizing, () async {
@@ -504,8 +529,9 @@ class StorageConnectionController extends ChangeNotifier {
           _authorizations.remove(provider);
         }
       });
-    } on _StorageAuthorizationCancelled {
-      // User cancellation never registers a late provider response.
+      return true;
+    } on StorageAuthorizationCancelled {
+      return false;
     } finally {
       // A rejected duplicate invocation never owns the active consent. Nor may
       // an old completion discard a replacement prepared while it was pending.
@@ -1166,6 +1192,8 @@ class StorageConnectionController extends ChangeNotifier {
     if (data == null) {
       _awaitingMetadata.remove(provider);
       _connections.remove(provider);
+      _errors.remove(provider);
+      _authorizationErrors.remove(provider);
       _clearOperations.remove(provider);
       _clearOtpRetryAt.remove(provider);
       _sessions.remove(provider)?.dispose();
@@ -1211,6 +1239,8 @@ class StorageConnectionController extends ChangeNotifier {
     authorization.dispose();
     _labels.clear();
     _connections.clear();
+    _errors.clear();
+    _authorizationErrors.clear();
     _clearOperations.clear();
     _clearOtpRetryAt.clear();
     super.dispose();
@@ -1232,8 +1262,4 @@ class _StorageAuthorization {
   void cancel() {
     cancelRequested = true;
   }
-}
-
-class _StorageAuthorizationCancelled implements Exception {
-  const _StorageAuthorizationCancelled();
 }

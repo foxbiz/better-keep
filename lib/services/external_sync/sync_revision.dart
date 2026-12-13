@@ -70,8 +70,6 @@ class SyncRevision extends SyncVersion {
   final List<String> legacyContentFingerprints;
   final List<String> blobIds;
 
-  /// The revision this edit was made from, when the writer recorded it.
-  /// Older writers omit it; it never participates in ordering or identity.
   final String? parentRevisionId;
 
   SyncRevision withParent(String? parent) => SyncRevision(

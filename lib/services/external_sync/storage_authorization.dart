@@ -119,9 +119,16 @@ class StorageAuthorizationClient {
     if (_disposed) throw StateError('Storage authorization session ended');
   }
 
-  Future<PreparedStorageAuthorization> prepare(String provider) {
+  Future<PreparedStorageAuthorization> prepare(
+    String provider, {
+    bool useDefaultBrowser = false,
+  }) {
     _guard();
-    return platform.prepareStorageAuthorization(provider, this);
+    return platform.prepareStorageAuthorization(
+      provider,
+      this,
+      useDefaultBrowser: useDefaultBrowser,
+    );
   }
 
   Future<bool> supports(

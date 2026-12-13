@@ -34,6 +34,7 @@ class StoragePkce {
     required this.clientId,
     required this.redirect,
     required this.offline,
+    this.selectGoogleAccount = false,
     this.returnUri,
   }) : verifier = SyncCipher.newCapability() {
     if (!['google_drive', 'dropbox'].contains(provider) || clientId.isEmpty) {
@@ -67,6 +68,7 @@ class StoragePkce {
   final String clientId;
   final Uri redirect;
   final bool offline;
+  final bool selectGoogleAccount;
 
   /// Local delivery endpoint, distinct from the provider's registered HTTPS URI.
   final Uri? returnUri;
@@ -88,7 +90,7 @@ class StoragePkce {
       if (provider == 'google_drive') ...{
         'scope': googleStorageScopes.join(' '),
         'access_type': 'offline',
-        'prompt': 'consent',
+        'prompt': selectGoogleAccount ? 'select_account consent' : 'consent',
       } else ...{
         'scope': 'account_info.read files.metadata.read files.content.read files.content.write',
         'token_access_type': offline ? 'offline' : 'online',

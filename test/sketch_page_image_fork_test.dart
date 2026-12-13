@@ -109,6 +109,23 @@ void main() {
     );
     await tester.drag(find.byType(InteractiveViewer), const Offset(80, 60));
     sketch.assignFrom(remote);
+    sketch.backgroundImage = '$backgroundPath.missing';
+    await tester.pump(const Duration(seconds: 4));
+    await tester.binding.handlePopRoute();
+    for (var i = 0; i < 200 && find.text('Discard').evaluate().isEmpty; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(saves, 1);
+    expect(note.sketches, hasLength(1));
+    expect(find.text('Discard'), findsOneWidget);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    sketch.backgroundImage = backgroundPath;
+    await tester.drag(find.byType(InteractiveViewer), const Offset(80, 60));
     await tester.pump(const Duration(seconds: 4));
     for (var i = 0; i < 200 && saves < 2; i++) {
       await tester.runAsync(
@@ -134,7 +151,6 @@ void main() {
   });
 }
 
-// Low-resolution thumbnails can be identical for distinct drawings.
 class _SamePreview extends FlutterImageCompressPlatform {
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();

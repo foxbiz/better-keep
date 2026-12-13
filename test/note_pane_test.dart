@@ -1271,6 +1271,7 @@ class _RecordingNote extends Note {
 
   @override
   Future<int> delete({
+    String? expectedDraftContent,
     bool trackSync = true,
     ModelChangeOrigin origin = ModelChangeOrigin.local,
   }) async {

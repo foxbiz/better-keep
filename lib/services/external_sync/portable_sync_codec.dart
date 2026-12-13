@@ -78,11 +78,9 @@ class PortableSyncCodec {
     ],
   };
 
-  /// Attachment fields every device stores alike; file paths differ.
   static Map<String, List<String>> get portableAttachmentFields =>
       _attachmentFields;
 
-  /// Attachment fields naming local files, whose paths differ by device.
   static Map<String, List<String>> get localFileFields => _fileFields;
 
   static const _fileFields = {

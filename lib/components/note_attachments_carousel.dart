@@ -13,8 +13,6 @@ class NoteAttachmentsCarousel extends StatefulWidget {
   final double height;
   final Note note;
 
-  /// False once the open note can take no more changes: images only preview
-  /// and sketches do not open for drawing.
   final bool editable;
   final void Function()? onPop;
   final ScrollController? scrollController;

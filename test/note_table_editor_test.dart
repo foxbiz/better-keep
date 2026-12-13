@@ -1,3 +1,4 @@
+import 'dart:ui' as ui;
 import 'dart:convert';
 
 import 'package:better_keep/state.dart';
@@ -18,6 +19,7 @@ import 'package:better_keep/pages/note_editor/embeds/note_embed_editing.dart';
 import 'package:better_keep/pages/note_editor/embeds/note_table_embed.dart';
 import 'package:better_keep/pages/note_editor/note_editor_toolbar.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_quill/quill_delta.dart';
@@ -335,10 +337,6 @@ void main() {
       (root.document.toDelta().first.data as Map)[NoteTableData.type],
     );
     expect(data.columnWidths[0], closeTo(originalWidth + 70, 0.1));
-    // The widened table now fits the editor by scaling; drags follow the
-    // pointer, so a screen distance is divided by that scale.
-    final rowScale =
-        tester.getRect(firstCell).width / tester.getSize(firstCell).width;
     final rowDrag = await tester.startGesture(
       tester.getCenter(find.byKey(const ValueKey('table_resize_row_0'))),
     );
@@ -351,7 +349,7 @@ void main() {
     data = NoteTableData.fromJson(
       (root.document.toDelta().first.data as Map)[NoteTableData.type],
     );
-    expect(data.rowHeights[0], closeTo(72 + 40 / rowScale, 0.1));
+    expect(data.rowHeights[0], closeTo(72 + 40, 0.1));
     await tester.tap(find.byKey(const ValueKey('table_column_0')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete table'));
@@ -976,21 +974,15 @@ void main() {
   );
 
   testWidgets(
-    'narrow screens scale a table down instead of reflowing its text',
+    'tables fit columns down to a comfortable width, then scroll sideways',
     (tester) async {
       tester.view.physicalSize = const Size(1200, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
-      final table = NoteTableData(
-        rows: 1,
-        columns: 2,
-        cells: {
-          '0:0': [
-            {'insert': 'A sentence long enough to wrap in a narrow cell\n'},
-          ],
-        },
-      );
-      Future<(Rect, Size)> layout(double width) async {
+      Future<(Rect, Rect, ScrollPosition)> layout(
+        NoteTableData table,
+        double width,
+      ) async {
         final root = _controller(table)..readOnly = true;
         final editing = NoteEmbedEditing();
         final focus = FocusNode();
@@ -1007,36 +999,62 @@ void main() {
               matching: find.bySubtype<QuillEditor>(),
             )
             .first;
+        final scrollable = tester.state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byKey(ValueKey('table_horizontal_${table.id}')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
         return (
           tester.getRect(find.byType(NoteTableView)),
-          tester.getSize(cell),
+          tester.getRect(cell),
+          scrollable.position,
         );
       }
 
-      final (wide, wideCell) = await layout(900);
-      final (narrow, narrowCell) = await layout(360);
+      final small = NoteTableData(rows: 1, columns: 2);
+      final (_, smallCell, smallScroll) = await layout(small, 360);
+      expect(smallCell.width, closeTo((360 - 2) / 2, 1));
+      expect(smallScroll.maxScrollExtent, 0);
 
-      expect(wide.width, closeTo(900, 1));
-      expect(narrowCell.width, closeTo((640 - 2) / 2, 1));
-      expect(narrowCell.height, wideCell.height);
+      final wide = NoteTableData(rows: 1, columns: 5);
+      final (narrow, wideCell, wideScroll) = await layout(wide, 360);
       expect(narrow.width, lessThanOrEqualTo(360.5));
-      final scale = narrow.width / 640;
-      expect(narrow.height, closeTo(wide.height * scale, 2));
+      expect(wideCell.width, closeTo(140, 1));
+      expect(wideScroll.maxScrollExtent, greaterThan(0));
+      expect(
+        find.byKey(ValueKey('table_edge_fade_${wide.id}')),
+        findsOneWidget,
+      );
+      await tester.drag(
+        find.byKey(ValueKey('table_horizontal_${wide.id}')),
+        const Offset(-200, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(wideScroll.pixels, greaterThan(0));
 
-      final (tiny, tinyCell) = await layout(288);
-      expect(tiny.width, lessThanOrEqualTo(288.5));
-      expect(tinyCell.width, lessThan(150));
+      final (_, desktopCell, desktopScroll) = await layout(
+        NoteTableData(rows: 1, columns: 5),
+        900,
+      );
+      expect(desktopCell.width, closeTo((900 - 2) / 5, 1));
+      expect(desktopScroll.maxScrollExtent, 0);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 600));
     },
   );
 
-  testWidgets('resizing a scaled table follows the pointer', (tester) async {
+  testWidgets('without row numbers the fade starts at the table edge', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final table = NoteTableData(rows: 2, columns: 2);
+    expect(AppState.tableHeaders, isFalse);
+    final table = NoteTableData(rows: 2, columns: 5);
     final root = _controller(table);
     final editing = NoteEmbedEditing();
     final focus = FocusNode();
@@ -1046,29 +1064,107 @@ void main() {
       focus.dispose();
     });
     await tester.pumpWidget(_editor(root, editing, focus, width: 360));
-    final firstCell = find
-        .descendant(
-          of: find.byType(NoteTableView),
-          matching: find.bySubtype<QuillEditor>(),
+    await tester.pumpAndSettle();
+    final viewport = find.byKey(ValueKey('table_horizontal_${table.id}'));
+    tester.widget<SingleChildScrollView>(viewport).controller!.jumpTo(60);
+    await tester.pumpAndSettle();
+
+    final view = tester.renderObject<RenderBox>(find.byType(NoteTableView));
+    RenderObject? node = view;
+    while (node is! RenderRepaintBoundary) {
+      node = node!.parent;
+    }
+    final boundary = node;
+    final pixels = (await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (image.width, data!);
+    }))!;
+    final (width, data) = pixels;
+    int ink(Offset global) {
+      final local = boundary.globalToLocal(global);
+      final i = (local.dy.floor() * width + local.dx.floor()) * 4;
+      return 765 -
+          data.getUint8(i) -
+          data.getUint8(i + 1) -
+          data.getUint8(i + 2);
+    }
+
+    final bounds = tester.getRect(viewport);
+    final cell = tester.getRect(
+      find
+          .ancestor(
+            of: find
+                .descendant(
+                  of: find.byType(NoteTableView),
+                  matching: find.bySubtype<QuillEditor>(),
+                )
+                .first,
+            matching: find.byType(DecoratedBox),
+          )
+          .first,
+    );
+    final line = cell.bottom - 0.5;
+    final samples = [
+      for (var x = 1.0; x <= 40; x += 3) ink(Offset(bounds.left + x, line)),
+    ];
+    final full = ink(Offset(bounds.left + 36, line));
+    expect(full, greaterThan(0));
+    expect(samples.first, lessThan(full));
+    for (var i = 1; i < samples.length; i++) {
+      expect(samples[i], greaterThanOrEqualTo(samples[i - 1] - 2));
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 600));
+  });
+
+  testWidgets('selecting a partly hidden cell scrolls it into view', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final table = NoteTableData(rows: 1, columns: 5);
+    final root = _controller(table);
+    final editing = NoteEmbedEditing();
+    final focus = FocusNode();
+    addTearDown(() {
+      root.dispose();
+      editing.dispose();
+      focus.dispose();
+    });
+    await tester.pumpWidget(_editor(root, editing, focus, width: 360));
+    await tester.pumpAndSettle();
+    final viewport = find.byKey(ValueKey('table_horizontal_${table.id}'));
+    final position = tester
+        .state<ScrollableState>(
+          find
+              .descendant(of: viewport, matching: find.byType(Scrollable))
+              .first,
         )
-        .first;
-    await tester.tap(firstCell);
-    await tester.pumpAndSettle();
-    final before = tester.getRect(firstCell);
-    final logicalBefore = tester.getSize(firstCell).width;
-    final scale = before.width / logicalBefore;
-    expect(scale, lessThan(1));
-    final drag = await tester.startGesture(
-      tester.getCenter(find.byKey(const ValueKey('table_resize_column_0'))),
+        .position;
+    final cells = find.descendant(
+      of: find.byType(NoteTableView),
+      matching: find.bySubtype<QuillEditor>(),
     );
-    await drag.moveBy(const Offset(30, 0));
-    await tester.pump();
-    await drag.up();
-    await tester.pumpAndSettle();
-    final stored = NoteTableData.fromJson(
-      (root.document.toDelta().first.data as Map)[NoteTableData.type],
+    final bounds = tester.getRect(viewport);
+    final hidden =
+        List.generate(
+          cells.evaluate().length,
+          (i) => tester.getRect(cells.at(i)),
+        ).indexWhere(
+          (rect) => rect.left < bounds.right && rect.right > bounds.right,
+        );
+    expect(hidden, isNot(-1));
+    await tester.tapAt(
+      Offset(bounds.right - 12, tester.getRect(cells.at(hidden)).center.dy),
     );
-    expect(stored.columnWidths[0], closeTo(logicalBefore + 30 / scale, 1.5));
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0));
+    expect(
+      tester.getRect(cells.at(hidden)).right,
+      lessThanOrEqualTo(bounds.right + 0.5),
+    );
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 600));
   });

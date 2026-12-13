@@ -92,6 +92,100 @@ void main() {
     expect(note.locked, isFalse);
   });
 
+  test(
+    'an unlocked PIN session adopts attachments synced while editing',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('secret'));
+      await note.lock('1234');
+      await note.unlock('1234');
+      final remote = NoteAttachment.image(
+        NoteImage(
+          src: '/remote.jpg',
+          size: 5,
+          index: 0,
+          aspectRatio: '1:1',
+          lastModified: '2026-01-01',
+        ),
+      )..id = 'remote';
+      await database.update('note', {
+        'attachments': jsonEncode([remote.toJson()]),
+      });
+      await note.saveEditorSnapshot(
+        title: 'Plan',
+        content: _content('edited'),
+        plainText: 'edited',
+        expectedStoredContent: _content('secret'),
+      );
+      expect(note.attachments.single.id, 'remote');
+      expect(
+        (await database.query('note')).single['attachments'],
+        contains('remote'),
+      );
+    },
+  );
+
+  test(
+    'lock changes reject stale content even when the lock flag is unchanged',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('first'));
+      await note.save();
+      final stale = (await Note.findById(note.id!))!;
+      note.content = _content('second');
+      await note.save();
+      await expectLater(stale.lock('2468'), throwsA(isA<NoteLockException>()));
+      expect(
+        (await database.query('note')).single['content'],
+        _content('second'),
+      );
+
+      await note.lock('2468');
+      final changed = await encrypt(_content('third'), '2468');
+      await database.update('note', {'content': changed});
+      await expectLater(
+        note.removeLock('2468'),
+        throwsA(isA<NoteLockRemovalException>()),
+      );
+      final row = (await database.query('note')).single;
+      expect(row['locked'], 1);
+      expect(row['content'], changed);
+    },
+  );
+
+  test(
+    'pending editor text reaches storage only in the locked transaction',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('original'));
+      await note.save();
+      final edit = (
+        title: 'Plan',
+        content: _content('private'),
+        plainText: 'private',
+        baseContent: note.content,
+      );
+      final original = (await database.query('note')).single;
+      Note.lockBeforeCommitOverride = (_) async =>
+          throw StateError('injected lock failure');
+      await expectLater(
+        note.lock('2468', edit: edit),
+        throwsA(isA<NoteLockException>()),
+      );
+      expect((await database.query('note')).single, original);
+      expect(note.content, original['content']);
+      Note.lockBeforeCommitOverride = null;
+      await database.update('note', {'labels': 'Remote', 'archived': 1});
+      await note.lock('2468', edit: edit);
+      final locked = (await database.query('note')).single;
+      expect(locked['locked'], 1);
+      expect(locked['labels'], 'Remote');
+      expect(locked['archived'], 1);
+      expect(locked['plain_text'], isEmpty);
+      expect(await decrypt(locked['content'] as String, '2468'), edit.content);
+    },
+  );
+
   test('a lock made or removed elsewhere is never overwritten', () async {
     Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
     final note = Note(title: 'Plan', content: _content('Plain secret'));
@@ -156,7 +250,20 @@ void main() {
       'created_at': DateTime(2021).toIso8601String(),
     });
 
+    await database.delete(
+      'sync_track',
+      where: 'local_id = ?',
+      whereArgs: [note.id],
+    );
     expect(await SyncMutationJournal.restoreLostNoteIdentities(database), 1);
+    final upload = (await database.query(
+      'sync_track',
+      where: 'local_id = ?',
+      whereArgs: [note.id],
+    )).single;
+    expect(upload['remote_id'], syncId);
+    expect(upload['status'], 'pending');
+    expect(upload['action'], 'upload');
     final rows = {
       for (final row in await database.query('note')) row['id']: row['sync_id'],
     };

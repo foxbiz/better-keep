@@ -1,20 +1,9 @@
 import 'dart:convert';
 
+import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
+import 'package:better_keep/services/external_sync/sync_version.dart';
 import 'package:sqflite/sqflite.dart';
 
-import 'external_sync/sync_mutation_journal.dart';
-import 'external_sync/sync_version.dart';
-
-/// The last revision of a note this device knows another replica also holds,
-/// and a snapshot of the note as it was when local edits started from it.
-///
-/// A local edit is unshared while the journal revision differs from
-/// [revisionId]. An incoming revision newer than [revisionId] was then made
-/// without seeing that edit, so both must be merged rather than ordered.
-/// [ownParentId] is set once this device publishes its own edit: the revision
-/// that edit derived from, so a concurrent sibling can be recognized. The
-/// snapshot then holds the published edit as captured for publication, and
-/// [parentSnapshot] the revision it derived from, the ancestor of a sibling.
 class NoteSyncBase {
   NoteSyncBase._(this.row);
 
@@ -39,7 +28,7 @@ class NoteSyncBase {
   String get entityId => row['entity_id'] as String;
   String get revisionId => row['revision_id'] as String;
   String? get ownParentId => row['own_parent_id'] as String?;
-  bool get hasSnapshot => row['snapshot'] == 1;
+  bool get hasSnapshot => row['snapshot'] == 1 && row['deleted'] != 1;
 
   SyncVersion get version => SyncVersion(
     kind: SyncEntityKind.note,
@@ -70,16 +59,14 @@ class NoteSyncBase {
 
   static const _slotColumns = {'parent_snapshot': 'TEXT', 'sent': 'TEXT'};
   static const _sentLimit = 8;
+  static const _sentWithFields = 3;
 
-  /// This device's revisions read for publication and not yet known to be
-  /// superseded: id and captured fields, oldest first.
   List<Map<String, Object?>> get _sent => [
     if (row['sent'] case final String value)
       for (final entry in json.decode(value) as List)
         Map<String, Object?>.from(entry as Map),
   ];
 
-  /// Whether [revisionId] is a revision this device itself wrote.
   bool isOwn(String revisionId) =>
       revisionId == this.revisionId ||
       _sent.any((entry) => entry['id'] == revisionId);
@@ -100,15 +87,13 @@ class NoteSyncBase {
       parent_snapshot TEXT, sent TEXT)''');
     await _addSlotColumns(db);
     await _forgetLocked(db);
-    _columnsReady[db.database] = true;
+    _columnsReady[db] = true;
   }
 
   static final _forgotten =
       'snapshot = 0, parent_snapshot = NULL, sent = NULL, '
       '${snapshotFields.map((f) => '$f = NULL').join(', ')}';
 
-  /// Drops note content kept for merges of notes that are now locked, so the
-  /// PIN protects every copy of their content.
   static Future<void> _forgetLocked(DatabaseExecutor db) async {
     final noteColumns = {
       for (final column in await db.rawQuery('PRAGMA table_info(note)'))
@@ -122,13 +107,12 @@ class NoteSyncBase {
     );
   }
 
-  /// Journals installed before locked notes were excluded from snapshots
-  /// still copy them, so their triggers are replaced.
   static Future<void> _replaceStaleTriggers(DatabaseExecutor db) async {
     final stale = await db.rawQuery(
       "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
       "AND name = 'replica_note_update' AND sql LIKE '%$table%' "
-      "AND sql NOT LIKE '%COALESCE(NEW.locked, 0) != 0%'",
+      "AND (sql NOT LIKE '%COALESCE(NEW.locked, 0) != 0%' "
+      "OR sql NOT LIKE '%AND deleted = 0%')",
     );
     if (stale.isNotEmpty) await SyncMutationJournal.upgradeChangeTracking(db);
   }
@@ -146,13 +130,10 @@ class NoteSyncBase {
     }
   }
 
-  /// Trigger SQL run before a local note update replaces the journal row:
-  /// while an unlocked note is still at its shared revision, remember its
-  /// content. Locking a note forgets every kept copy of its content.
   static String snapshotSql(String old, String updated) =>
       '''UPDATE $table SET snapshot = 1,
         ${snapshotFields.map((f) => '$f = $old.$f').join(', ')}
-      WHERE entity_id = $old.sync_id
+      WHERE entity_id = $old.sync_id AND deleted = 0
         AND COALESCE($old.locked, 0) = 0 AND COALESCE($updated.locked, 0) = 0
         AND revision_id = (
           SELECT revision_id FROM ${SyncMutationJournal.table}
@@ -168,11 +149,14 @@ class NoteSyncBase {
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
       [name],
     )).isNotEmpty;
-    if (exists && name == table && _columnsReady[db.database] != true) {
-      _columnsReady[db.database] = true;
+    if (exists &&
+        name == table &&
+        _columnsReady[db.database] != true &&
+        _columnsReady[db] != true) {
       await _addSlotColumns(db);
       await _replaceStaleTriggers(db);
       await _forgetLocked(db);
+      _columnsReady[db] = true;
     }
     return exists;
   }
@@ -197,11 +181,26 @@ class NoteSyncBase {
       WHERE v.kind = 'note' AND (${acknowledged.join(' OR ')})''');
   }
 
+  static Future<void> initialize(Database db) async {
+    if (_columnsReady[db] == true) return;
+    if (await db.transaction((txn) => _installed(txn))) {
+      _columnsReady[db] = true;
+    }
+  }
+
   static Future<NoteSyncBase?> read(
     DatabaseExecutor db,
     String entityId,
   ) async {
     if (!await _installed(db)) return null;
+    final base = await _readIncludingPending(db, entityId);
+    return base?.revisionId == '' ? null : base;
+  }
+
+  static Future<NoteSyncBase?> _readIncludingPending(
+    DatabaseExecutor db,
+    String entityId,
+  ) async {
     final rows = await db.query(
       table,
       where: 'entity_id = ?',
@@ -210,12 +209,23 @@ class NoteSyncBase {
     return rows.isEmpty ? null : NoteSyncBase._(rows.single);
   }
 
-  /// The local note now holds [revision] exactly as another replica wrote it.
   static Future<void> received(
     DatabaseExecutor txn,
     SyncVersion revision,
   ) async {
     if (revision.kind != SyncEntityKind.note || !await _installed(txn)) return;
+    final current = await _readIncludingPending(txn, revision.entityId);
+    var sent = current?.row['sent'];
+    if (sent != null && !revision.deleted) {
+      final locked = await txn.query(
+        'note',
+        columns: ['locked'],
+        where: 'sync_id = ? AND locked = 1',
+        whereArgs: [revision.entityId],
+        limit: 1,
+      );
+      if (locked.isNotEmpty) sent = null;
+    }
     await txn.insert(table, {
       'entity_id': revision.entityId,
       'revision_id': revision.revisionId,
@@ -223,52 +233,58 @@ class NoteSyncBase {
       'deleted': revision.deleted ? 1 : 0,
       'own_parent_id': null,
       'snapshot': 0,
+      'sent': sent,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
-  /// Local [revision] was read for publication with fields [row], null for a
-  /// deletion. A published edit then serves as the ancestor of later merges,
-  /// and the revision is recognized as this device's own when it comes back.
   static Future<void> captured(
     DatabaseExecutor txn,
     SyncVersion revision,
     Map<String, Object?>? row,
   ) async {
     if (revision.kind != SyncEntityKind.note) return;
-    final current = await read(txn, revision.entityId);
-    if (current == null) return;
-    final sent = [
-      for (final entry in current._sent)
+    if (!await _installed(txn)) return;
+    final current = await _readIncludingPending(txn, revision.entityId);
+    final entries = [
+      for (final entry in current?._sent ?? const <Map<String, Object?>>[])
         if (entry['id'] != revision.revisionId) entry,
       {
         'id': revision.revisionId,
         'fields': row == null || _isLocked(row) ? null : fieldsOf(row),
       },
     ];
+    final kept = entries.length > _sentLimit
+        ? entries.sublist(entries.length - _sentLimit)
+        : entries;
+    final sent = [
+      for (final (index, entry) in kept.indexed)
+        index < kept.length - _sentWithFields ? {'id': entry['id']} : entry,
+    ];
+    if (current == null) {
+      await txn.insert(table, {
+        'entity_id': revision.entityId,
+        'revision_id': '',
+        'modified_at_micros': 0,
+        'deleted': 0,
+        'sent': json.encode(sent),
+      });
+      return;
+    }
     await txn.update(
       table,
-      {
-        'sent': json.encode(
-          sent.length > _sentLimit
-              ? sent.sublist(sent.length - _sentLimit)
-              : sent,
-        ),
-      },
+      {'sent': json.encode(sent)},
       where: 'entity_id = ?',
       whereArgs: [revision.entityId],
     );
   }
 
-  /// [revision], a local edit made from [parentRevisionId], reached a remote
-  /// replica. Its captured fields become the snapshot, and the snapshot of
-  /// [parentRevisionId] is kept as the ancestor of concurrent siblings.
   static Future<void> published(
     DatabaseExecutor txn,
     SyncVersion revision, {
     required String? parentRevisionId,
   }) async {
     if (revision.kind != SyncEntityKind.note || !await _installed(txn)) return;
-    final current = await read(txn, revision.entityId);
+    final current = await _readIncludingPending(txn, revision.entityId);
     if (current == null) {
       if (parentRevisionId != null) return;
       await txn.insert(table, {
@@ -280,9 +296,12 @@ class NoteSyncBase {
       });
       return;
     }
+    final pending = current.revisionId.isEmpty;
     if (current.revisionId == revision.revisionId ||
-        current.revisionId != parentRevisionId ||
-        revision.compareTo(current.version) <= 0) {
+        (pending
+            ? parentRevisionId != null
+            : current.revisionId != parentRevisionId) ||
+        (!pending && revision.compareTo(current.version) <= 0)) {
       return;
     }
     final sent = current._sent;
@@ -292,6 +311,11 @@ class NoteSyncBase {
     final captured = index < 0
         ? null
         : (sent[index]['fields'] as Map?)?.cast<String, Object?>();
+    final keepsParent =
+        index >= 0 &&
+        !sent[index].containsKey('fields') &&
+        current.hasSnapshot &&
+        !_isLocked(current.row);
     await txn.update(
       table,
       {
@@ -302,8 +326,9 @@ class NoteSyncBase {
         'parent_snapshot': current.hasSnapshot && !_isLocked(current.row)
             ? json.encode(fieldsOf(current.row))
             : null,
-        'snapshot': captured == null ? 0 : 1,
-        for (final field in snapshotFields) field: captured?[field],
+        'snapshot': captured != null || keepsParent ? 1 : 0,
+        for (final field in snapshotFields)
+          field: keepsParent ? current.row[field] : captured?[field],
         'sent': index < 0
             ? current.row['sent']
             : json.encode(sent.sublist(index + 1)),
@@ -313,7 +338,6 @@ class NoteSyncBase {
     );
   }
 
-  /// The revision a new local edit derives from, for publication.
   static Future<String?> parentFor(
     DatabaseExecutor db,
     SyncVersion local,
@@ -323,9 +347,6 @@ class NoteSyncBase {
     return base.revisionId;
   }
 
-  /// Whether the [remote] revision must be applied before [local] can replace
-  /// it: it is newer, or it was written after the revision [local] was made
-  /// from and so has to be merged into it first.
   static bool remoteSupersedes(
     SyncVersion remote,
     SyncVersion local,
@@ -341,16 +362,6 @@ class NoteSyncBase {
         remote.compareTo(base.version) > 0;
   }
 
-  /// Whether [incoming] was made without seeing this device's current edit.
-  ///
-  /// [incomingParent] is the revision [incoming] derived from, when known.
-  /// [descendsFrom] answers whether a revision reaches another through
-  /// revisions that are known but not yet applied. [linear] states that every
-  /// incoming revision derives from the last one this device shares, as on a
-  /// store whose writers must apply newer revisions before writing.
-  ///
-  /// The conflict's ancestor is a snapshot only when [incoming] is known to
-  /// derive from it; otherwise it is null and the merge keeps both sides.
   static Future<NoteSyncConflict?> detect(
     DatabaseExecutor db,
     SyncVersion incoming, {
@@ -408,17 +419,14 @@ class NoteSyncBase {
   }
 }
 
-/// A local note edit and an incoming revision made concurrently.
 class NoteSyncConflict {
   NoteSyncConflict._(this.base, this.local, this.ancestor);
 
   final NoteSyncBase base;
   final SyncLocalVersion local;
 
-  /// The note as it was where both edits diverged, or null when unknown.
   final Map<String, Object?>? ancestor;
 
-  /// The conflict still describes the stored note.
   Future<bool> isCurrent(DatabaseExecutor db) async {
     final now = await SyncMutationJournal.current(
       db,

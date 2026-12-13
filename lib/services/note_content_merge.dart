@@ -6,8 +6,6 @@ import 'package:better_keep/utils/quill_config.dart';
 import 'package:flutter_quill/quill_delta.dart';
 import 'package:uuid/uuid.dart';
 
-/// The editor's view of stored note content: an H1 title line followed by the
-/// body document, or a separately stored title for older and imported notes.
 class NoteEditorContent {
   const NoteEditorContent(this.title, this.body);
 
@@ -47,7 +45,6 @@ class NoteEditorContent {
     );
   }
 
-  /// The exact format the note editor saves.
   String encode() => json.encode([
     if (title.isNotEmpty) ...[
       {'insert': title},
@@ -60,12 +57,6 @@ class NoteEditorContent {
   ]);
 }
 
-/// Combines concurrent edits made from a common [base] revision.
-///
-/// Paragraphs changed on only one side are taken from that side. Edits inside
-/// the same table are merged cell by cell. When both sides changed the same
-/// paragraph, both versions are kept rather than interleaving characters, and
-/// when both reshaped the same table, both tables are kept.
 NoteEditorContent mergeNoteEditorContent({
   required NoteEditorContent base,
   required NoteEditorContent local,
@@ -164,7 +155,15 @@ List<_LineEdit> _lineEdits(
   for (var i = 0; i <= baseLength; i++) {
     final other = i == baseLength ? lines.length : matches[i];
     if (other < 0) continue;
-    if (i != baseStart || other != otherStart) {
+    if (i - baseStart == other - otherStart) {
+      for (var line = 0; line < i - baseStart; line++) {
+        edits.add(
+          _LineEdit(baseStart + line, baseStart + line + 1, [
+            lines[otherStart + line],
+          ], local),
+        );
+      }
+    } else {
       edits.add(
         _LineEdit(baseStart, i, lines.sublist(otherStart, other), local),
       );
@@ -175,9 +174,6 @@ List<_LineEdit> _lineEdits(
   return edits;
 }
 
-/// Combines two versions whose common ancestor is unknown. Lines present in
-/// both are kept once and every other line of either side is kept, so neither
-/// side's text is lost. Tables both sides changed are kept twice.
 List<dynamic> mergeNoteDocumentsWithoutBase({
   required List<dynamic> local,
   required List<dynamic> remote,
@@ -204,13 +200,28 @@ List<dynamic> mergeNoteDocumentsWithoutBase({
     local: local,
     remote: remote,
   );
+  Map<String, int> counts(List<_Line> lines) {
+    final result = <String, int>{};
+    for (final line in lines) {
+      result[line.key] = (result[line.key] ?? 0) + 1;
+    }
+    return result;
+  }
+
+  final inLocal = counts(localLines);
+  final inRemote = counts(remoteLines);
+  final emitted = <String, int>{};
+  final kept = [
+    for (final line in _lines(merged))
+      if (_keepOccurrence(line.key, emitted, inLocal, inRemote)) ...line.ops,
+  ];
   final seen = <String>{};
   return [
-    for (final raw in merged)
+    for (final raw in Delta.fromJson(kept).toJson())
       if (_tableData(raw) case final table?
           when table['id'] is String && !seen.add(table['id'] as String))
         {
-          ...(raw as Map<String, dynamic>),
+          ...raw,
           'insert': {
             NoteTableData.type: {...table, 'id': const Uuid().v4()},
           },
@@ -218,6 +229,20 @@ List<dynamic> mergeNoteDocumentsWithoutBase({
       else
         raw,
   ];
+}
+
+bool _keepOccurrence(
+  String key,
+  Map<String, int> emitted,
+  Map<String, int> inLocal,
+  Map<String, int> inRemote,
+) {
+  final shown = (emitted[key] ?? 0) + 1;
+  emitted[key] = shown;
+  final local = inLocal[key] ?? 0;
+  final remote = inRemote[key] ?? 0;
+  final limit = local > remote ? local : remote;
+  return limit == 0 || shown <= limit;
 }
 
 class _Line {
@@ -292,8 +317,6 @@ String _canonical(Object? value) {
   return json.encode(value);
 }
 
-/// For each base index, the matched index in [other] or -1, from a longest
-/// common subsequence. Very different inputs are treated as fully replaced.
 List<int> _matches(List<int> base, List<int> other) {
   final result = List<int>.filled(base.length, -1);
   var start = 0;

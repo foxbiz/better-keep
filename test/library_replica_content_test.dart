@@ -215,6 +215,27 @@ void main() {
     );
   }
 
+  test('a clock-ahead download merges an edit made in flight', () async {
+    await a.note();
+    final remote = _Remote('drive');
+    await a.engine.sync(remote);
+    await b.engine.sync(remote);
+    await a.db.update('note', {'title': 'Incoming edit'}, where: 'id = 1');
+    await a.db.update(SyncMutationJournal.table, {
+      'modified_at_micros': DateTime.now().microsecondsSinceEpoch + 600000000,
+    }, where: "kind = 'note'");
+    await a.engine.sync(remote);
+    remote.beforeRead = () async {
+      remote.beforeRead = null;
+      await b.db.update('note', {'pinned': 1});
+    };
+    await b.engine.sync(remote);
+    final merged = (await b.db.query('note')).single;
+    expect(merged['title'], 'Incoming edit');
+    expect(merged['pinned'], 1);
+    expect(await b.store.inbox('drive'), isEmpty);
+  });
+
   test(
     'local edit during incoming download wins and drains the inbox in one pass',
     () async {

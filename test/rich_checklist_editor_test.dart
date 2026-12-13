@@ -767,6 +767,70 @@ void main() {
     expect(find.byType(RichChecklistEditor), findsOneWidget);
   });
 
+  testWidgets('leaving an unreadable note closes routes above the editor', (
+    tester,
+  ) async {
+    final document = RichChecklistDocument([_item('a', 'First')]);
+    final note = _UnreadableNote(
+      id: 7,
+      content: _content('Tasks', document.items),
+    );
+    final codec = ChecklistDeltaCodec();
+    final body = codec.encodeBody(document);
+    final block = codec
+        .findChecklistBlockAt(documentFromJsonSafe(body), 0)
+        .slice!
+        .copyWith(document: document);
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigator,
+        localizationsDelegates: betterKeepLocalizationDelegates,
+        supportedLocales: betterKeepSupportedLocales,
+        home: const SizedBox(),
+      ),
+    );
+    Object? result;
+    unawaited(
+      navigator.currentState!
+          .push<Object?>(
+            MaterialPageRoute(
+              builder: (_) => RichChecklistEditor(
+                note: note,
+                session: ChecklistBlockEditSession(
+                  title: 'Tasks',
+                  bodyDelta: body,
+                  block: block,
+                  selectionStart: 0,
+                  selectionEnd: 0,
+                ),
+              ),
+            ),
+          )
+          .then((value) => result = value),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('First', findRichText: true));
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    await tester.pump();
+    unawaited(
+      showDialog<void>(
+        context: navigator.currentContext!,
+        builder: (_) => const AlertDialog(title: Text('Over the editor')),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Over the editor'), findsNothing);
+    expect(find.byType(RichChecklistEditor), findsNothing);
+    expect(result, isA<RichChecklistEditorResult>());
+    expect((result! as RichChecklistEditorResult).unsaved, isTrue);
+  });
+
   testWidgets('iOS Return creates exactly one new checklist row', (
     tester,
   ) async {
@@ -3560,6 +3624,7 @@ class _RecordingNote extends Note {
 
   @override
   Future<int> delete({
+    String? expectedDraftContent,
     bool trackSync = true,
     ModelChangeOrigin origin = ModelChangeOrigin.local,
   }) async {
@@ -3603,6 +3668,13 @@ class _ChangedElsewhereNote extends _RecordingNote {
   @override
   Future<StoredNoteEditorState?> readStoredEditorState() async =>
       StoredNoteEditorState('Tasks', content ?? '', const {});
+}
+
+class _UnreadableNote extends _ChangedElsewhereNote {
+  _UnreadableNote({super.id, super.content});
+
+  @override
+  Future<StoredNoteEditorState?> readStoredEditorState() async => null;
 }
 
 class _DeferredSaveNote extends _RecordingNote {

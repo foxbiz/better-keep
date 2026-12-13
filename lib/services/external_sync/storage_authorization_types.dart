@@ -61,6 +61,10 @@ abstract class PreparedStorageAuthorization {
   Future<void> cancel();
 }
 
+class StorageAuthorizationCancelled implements Exception {
+  const StorageAuthorizationCancelled();
+}
+
 Never storageConsentRequired() =>
     throw const SyncProviderFailure(SyncProviderFailureKind.reconnectRequired);
 
