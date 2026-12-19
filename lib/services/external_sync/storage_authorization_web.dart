@@ -9,8 +9,9 @@ import 'sync_provider_adapter.dart';
 
 Future<PreparedStorageAuthorization> prepareStorageAuthorization(
   String provider,
-  StorageAuthorizationClient client,
-) async {
+  StorageAuthorizationClient client, {
+  bool useDefaultBrowser = false,
+}) async {
   final exchangeConfig = provider == 'google_drive'
       ? await client.prepareExchange(provider)
       : null;

@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:better_keep/models/app_progress.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
@@ -76,11 +77,17 @@ class SyncMutationJournal {
       ON $table(kind, local_id)''');
     await db.execute('''CREATE TABLE IF NOT EXISTS $guardTable (
       id INTEGER PRIMARY KEY CHECK(id = 1), depth INTEGER NOT NULL)''');
+    await NoteSyncBase.createTable(db);
     for (final entry in _sources.entries) {
       final (source, identity, localId, fields) = entry.value;
       // Individual model tests and older schemas may not have every domain table.
       if (!await _hasTable(db, source)) continue;
       final kind = entry.key.name;
+      final snapshot =
+          entry.key == SyncEntityKind.note &&
+              await _hasColumns(db, source, NoteSyncBase.snapshotFields)
+          ? NoteSyncBase.snapshotSql('OLD', 'NEW')
+          : '';
       for (final operation in ['INSERT', 'UPDATE', 'DELETE']) {
         final ref = operation == 'DELETE' ? 'OLD' : 'NEW';
         final changes = operation == 'UPDATE'
@@ -98,6 +105,7 @@ class SyncMutationJournal {
           WHEN $ref.$identity IS NOT NULL AND $ref.$identity != ''
             AND NOT EXISTS(SELECT 1 FROM $guardTable WHERE id = 1) $changes
           BEGIN
+            ${operation == 'UPDATE' ? snapshot : ''}
             ${_writeSql(kind, '$ref.$identity', '$ref.$localId', operation == 'DELETE', change)}
           END''',
         );
@@ -116,6 +124,97 @@ class SyncMutationJournal {
   }
 
   static const _triggerOperations = ['insert', 'update', 'delete', 'identity'];
+
+  static Future<int> restoreLostNoteIdentities(DatabaseExecutor db) async {
+    if (!await _hasTable(db, table) ||
+        !await _hasColumns(db, 'note', const ['id', 'sync_id', 'created_at'])) {
+      return 0;
+    }
+    final tracked = await _hasColumns(db, 'sync_track', const [
+      'local_id',
+      'remote_id',
+    ]);
+    final lost = await db.rawQuery(
+      """SELECT n.id, n.created_at,
+        v.entity_id AS journaled, v.deleted, v.modified_at_micros,
+        ${tracked ? """(SELECT t.remote_id FROM sync_track t
+          WHERE t.local_id = n.id AND t.remote_id IS NOT NULL
+            AND t.remote_id != '' LIMIT 1)""" : 'NULL'} AS tracked
+      FROM note n LEFT JOIN $table v ON v.rowid = (
+        SELECT rowid FROM $table WHERE kind = 'note'
+          AND local_id = CAST(n.id AS TEXT)
+        ORDER BY modified_at_micros DESC LIMIT 1)
+      WHERE n.sync_id IS NULL OR n.sync_id = ?""",
+      [''],
+    );
+    final queueUploads =
+        lost.isNotEmpty &&
+        tracked &&
+        await _hasColumns(db, 'sync_track', const [
+          'action',
+          'status',
+          'updated_at',
+        ]);
+    var restored = 0;
+    for (final row in lost) {
+      final String? identity;
+      if (row['journaled'] case final String journaled) {
+        final created = DateTime.tryParse(row['created_at']?.toString() ?? '');
+        final deletedAt = row['modified_at_micros'];
+        identity =
+            row['deleted'] == 1 &&
+                created != null &&
+                deletedAt is int &&
+                created.microsecondsSinceEpoch < deletedAt
+            ? journaled
+            : null;
+      } else {
+        identity = row['tracked'] as String?;
+      }
+      if (identity == null || identity.isEmpty) continue;
+      final taken = await db.query(
+        'note',
+        columns: ['id'],
+        where: 'sync_id = ?',
+        whereArgs: [identity],
+        limit: 1,
+      );
+      if (taken.isNotEmpty) continue;
+      if (queueUploads) {
+        final conflicts = await db.rawQuery(
+          "SELECT 1 FROM sync_track WHERE (local_id = ? AND remote_id IS NOT NULL "
+          "AND remote_id != '' AND remote_id != ?) OR (remote_id = ? AND local_id != ?) LIMIT 1",
+          [row['id'], identity, identity, row['id']],
+        );
+        if (conflicts.isNotEmpty) continue;
+      }
+      final changed = await db.update(
+        'note',
+        {'sync_id': identity},
+        where: "id = ? AND (sync_id IS NULL OR sync_id = '')",
+        whereArgs: [row['id']],
+      );
+      restored += changed;
+      if (changed > 0 && queueUploads) {
+        final track = {
+          'remote_id': identity,
+          'action': 'upload',
+          'status': 'pending',
+          'updated_at': DateTime.now().toIso8601String(),
+        };
+        if (await db.update(
+              'sync_track',
+              track,
+              where: 'local_id = ?',
+              whereArgs: [row['id']],
+            ) ==
+            0) {
+          await db.insert('sync_track', {...track, 'local_id': row['id']});
+        }
+      }
+    }
+    return restored;
+  }
 
   static final _noteUpdateChange =
       '''CASE
@@ -277,6 +376,7 @@ class SyncMutationJournal {
       'modified_at_micros': revision.modifiedAtMicros,
       'deleted': revision.deleted ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await NoteSyncBase.received(txn, revision);
   }
 
   static Future<bool> isInstalled(DatabaseExecutor db) => _hasTable(db, table);
@@ -298,6 +398,18 @@ class SyncMutationJournal {
       );
       await txn.delete(guardTable, where: 'depth = 0');
     }
+  }
+
+  static Future<bool> _hasColumns(
+    DatabaseExecutor db,
+    String table,
+    List<String> names,
+  ) async {
+    final columns = {
+      for (final row in await db.rawQuery('PRAGMA table_info($table)'))
+        row['name'],
+    };
+    return names.every(columns.contains);
   }
 
   static Future<bool> _hasTable(DatabaseExecutor db, String name) async =>

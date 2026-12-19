@@ -52,6 +52,10 @@ subprojects {
                 // See: https://developer.android.com/guide/practices/page-sizes
                 if (project.name == "whisper_flutter_new") {
                     ndkVersion = "28.2.13676358"
+                    externalNativeBuild.cmake.path = rootProject.file("whisper/CMakeLists.txt")
+                    defaultConfig.externalNativeBuild.cmake.arguments(
+                        "-DWHISPER_SRC_DIR=${project.projectDir.parentFile}/src"
+                    )
                 }
             }
         }

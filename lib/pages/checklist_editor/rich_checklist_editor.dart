@@ -131,6 +131,7 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
   bool _closing = false;
   bool _allowPop = false;
   bool _externalConflict = false;
+  bool _leftUnsaved = false;
   String? _lastPersistedContent;
   Note? _externalNote;
   bool _requiresFullRefresh = false;
@@ -594,11 +595,39 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
     }
     final save = _saveTail.then((_) async {
       try {
-        final saved = await widget.note.saveEditorSnapshot(
-          title: snapshot.title,
-          content: snapshot.content,
-          plainText: snapshot.plainText,
-        );
+        final int saved;
+        try {
+          saved = await widget.note.saveEditorSnapshot(
+            title: snapshot.title,
+            content: snapshot.content,
+            plainText: snapshot.plainText,
+            expectedStoredContent: widget.note.id == null
+                ? null
+                : _lastPersistedContent ?? '',
+          );
+        } on NoteEditorBaseChanged {
+          final stored = await widget.note.readStoredEditorState();
+          if (stored == null) {
+            _leaveUnsaved();
+            return;
+          }
+          if (mounted) {
+            setState(() {
+              _externalNote = Note(
+                id: widget.note.id,
+                syncId: widget.note.syncId,
+                title: stored.title,
+                content: stored.content,
+                plainText: stored.row['plain_text'] as String?,
+                updatedAt: DateTime.tryParse(
+                  stored.row['updated_at']?.toString() ?? '',
+                ),
+              );
+              _externalConflict = true;
+            });
+          }
+          return;
+        }
         if (saved < 0) throw StateError('Checklist save returned $saved');
         _bodyDelta = snapshot.bodyDelta;
         _history.rebaseSources(snapshot.collection);
@@ -707,7 +736,25 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
     );
   }
 
-  Object _navigationResult(_ChecklistWorkspaceSnapshot snapshot) {
+  void _leaveUnsaved() {
+    if (!mounted || _leftUnsaved) return;
+    _leftUnsaved = true;
+    _rowCommitTimer?.cancel();
+    _autosaveTimer?.cancel();
+    final result = _navigationResult(_buildWorkspaceSnapshot(), unsaved: true);
+    setState(() => _allowPop = true);
+    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      navigator.popUntil((current) => current == route);
+    }
+    navigator.pop(result);
+  }
+
+  Object _navigationResult(
+    _ChecklistWorkspaceSnapshot snapshot, {
+    bool unsaved = false,
+  }) {
     if (_collectionMode) {
       return RichChecklistCollectionEditorResult(
         title: snapshot.title,
@@ -718,6 +765,7 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
         selectionStart: snapshot.selectionStart,
         selectionEnd: snapshot.selectionEnd,
         requiresFullRefresh: _requiresFullRefresh,
+        unsaved: unsaved,
       );
     }
     final replacement = snapshot.entryReplacements.single;
@@ -734,11 +782,12 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
       selectionStart: snapshot.selectionStart,
       selectionEnd: snapshot.selectionEnd,
       requiresFullRefresh: _requiresFullRefresh,
+      unsaved: unsaved,
     );
   }
 
   Future<void> _close() async {
-    if (_closing || _externalConflict) return;
+    if (_closing || _externalConflict || _leftUnsaved) return;
     if (_hasActiveComposition) {
       _pendingCompositionMutation = () => unawaited(_close());
       _rowFocusNode.unfocus();
@@ -750,7 +799,7 @@ class _RichChecklistEditorState extends State<RichChecklistEditor>
     setState(() => _closing = true);
     try {
       await _enqueueSave();
-      if (!mounted) return;
+      if (!mounted || _leftUnsaved) return;
       if (_externalConflict) {
         setState(() => _closing = false);
         return;

@@ -34,6 +34,7 @@ import 'package:better_keep/models/app_progress.dart';
 import 'package:better_keep/services/apple_auth.dart';
 import 'package:better_keep/services/alarm_id_service.dart';
 import 'package:better_keep/services/connected_provider_lifecycle.dart';
+import 'package:better_keep/services/intent_handler_service.dart';
 import 'package:better_keep/services/database.dart';
 import 'package:better_keep/services/device_approval_notification_service.dart';
 import 'package:better_keep/services/e2ee/e2ee_service.dart';
@@ -2579,6 +2580,7 @@ class AuthService {
         }
       }
       signOutStage.value = null;
+      IntentHandlerService.instance.resumeAfterSignOut();
     } catch (_) {
       signOutStage.value = SignOutStage.retry;
       rethrow;
@@ -2614,6 +2616,10 @@ class AuthService {
     _postSignInFuture = null;
     postSignInState.value = PostSignInState.idle;
     try {
+      // An import must end while its own library is still open.
+      await IntentHandlerService.instance.pauseForSignOut().timeout(
+        signOutKeyTimeout,
+      );
       await Future.wait([
         SketchPreviewRepairService.stopStartupRepair().timeout(
           signOutKeyTimeout,

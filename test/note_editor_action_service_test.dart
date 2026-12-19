@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/note_attachment.dart';
 import 'package:better_keep/models/note_recording.dart';
 import 'package:better_keep/models/note_sync_track.dart';
+import 'package:better_keep/models/note_image.dart';
+import 'package:better_keep/models/sketch.dart';
 import 'package:better_keep/pages/note_editor/note_editor_action_service.dart';
+import 'package:better_keep/services/file_system_io.dart';
 import 'package:better_keep/state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -80,4 +84,54 @@ void main() {
       expect(await database.query(NoteSyncTrack.model), hasLength(1));
     },
   );
+
+  test('copied attachments keep their ids and own their files', () async {
+    final directory = await Directory.systemTemp.createTemp('copy_attachments');
+    addTearDown(() => directory.delete(recursive: true));
+    final image = File('${directory.path}/image.jpg')
+      ..writeAsBytesSync([1, 2, 3]);
+    final strokes = File('${directory.path}/strokes.json')
+      ..writeAsBytesSync([4, 5]);
+    final attachments = [
+      NoteAttachment.image(
+        NoteImage(
+          size: 3,
+          index: 0,
+          src: image.path,
+          aspectRatio: '1',
+          lastModified: '2026-01-01',
+        ),
+      )..id = 'image-1',
+      NoteAttachment.sketch(
+        SketchData(strokes: const [])
+          ..strokesFilePath = strokes.path
+          ..previewImage = '${directory.path}/missing.jpg',
+      )..id = 'sketch-1',
+    ];
+
+    final copies = await NoteEditorActionService.copyAttachments(
+      attachments,
+      files: _Files(directory.path),
+    );
+
+    expect(copies.map((a) => a.id), ['image-1', 'sketch-1']);
+    expect(copies.first.image!.src, isNot(image.path));
+    expect(File(copies.first.image!.src).readAsBytesSync(), [1, 2, 3]);
+    expect(copies.last.sketch!.strokesFilePath, isNot(strokes.path));
+    expect(File(copies.last.sketch!.strokesFilePath!).readAsBytesSync(), [
+      4,
+      5,
+    ]);
+    expect(copies.last.sketch!.previewImage, '${directory.path}/missing.jpg');
+    expect(attachments.first.image!.src, image.path);
+  });
+}
+
+class _Files extends IoFileSystem {
+  const _Files(this.directory);
+
+  final String directory;
+
+  @override
+  Future<String> get documentDir async => directory;
 }

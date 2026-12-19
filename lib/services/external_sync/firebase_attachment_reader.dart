@@ -3,9 +3,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:sqflite/sqflite.dart';
 
-import '../../utils/encryption.dart';
 import '../attachment_storage_repository.dart';
-import '../e2ee/crypto_primitives.dart';
+import '../e2ee/attachment_ciphertext.dart';
 import 'portable_sync_codec.dart';
 import 'sync_attachment_store.dart';
 import 'sync_replica_engine.dart';
@@ -102,18 +101,10 @@ class FirebaseAttachmentReader {
     try {
       late Uint8List plaintext;
       try {
-        plaintext = await FileEncryption.decryptBytes(bytes, copy);
-      } catch (_) {
+        plaintext = (await openStoredAttachment(bytes, copy)).bytes;
+      } finally {
         _guard();
-        // Only after authentication fails may a legacy plaintext/PIN source
-        // pass through. Unknown binary data remains an error.
-        if (isBytesPasswordEncrypted(bytes) ||
-            !FileEncryption.looksEncrypted(bytes)) {
-          return bytes;
-        }
-        rethrow;
       }
-      _guard();
       if (plaintext.isEmpty) {
         throw const FormatException('Attachment source is unavailable');
       }

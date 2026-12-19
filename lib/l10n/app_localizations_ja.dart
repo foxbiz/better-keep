@@ -144,6 +144,31 @@ class AppLocalizationsJa extends AppLocalizations {
   String get couldNotReadFile => 'ファイルを読み込めませんでした。別のファイルをお試しください。';
 
   @override
+  String get sharedFilesTooLarge =>
+      '共有されたファイルが大きすぎます。一度に共有できるのは100個まで、1個あたり50 MB、合計500 MBまでです。';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '以前の共有を処理中のため、$count件の共有を追加できませんでした。後でもう一度共有してください。',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '以前の共有$count件は、どのアカウントのものか確認できないため追加されていません。このデバイスを使う別の人の共有である可能性があります。あなたのメモに追加しますか？',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile => 'ファイルを開けませんでした。もう一度お試しください。';
 
   @override
@@ -921,6 +946,10 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get errorSavingNote => 'ノートの保存エラー';
+
+  @override
+  String get noteEditsSavedAsCopy =>
+      'このノートは別のデバイスで変更されたため、編集内容は新しいノートとして保存されました。';
 
   @override
   String get notes => 'ノート';

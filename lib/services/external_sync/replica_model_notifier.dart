@@ -43,7 +43,7 @@ class ReplicaModelNotifier {
     );
     return isCurrent() &&
         current != null &&
-        current.compareTo(change.revision) == 0;
+        current.compareTo(change.merged ?? change.revision) == 0;
   }
 
   Future<void> apply(SyncAppliedChange change) async {
@@ -66,7 +66,7 @@ class ReplicaModelNotifier {
         if (!await _stillCurrent(change)) return;
         note.notify(change.event, false, ModelChangeOrigin.remoteSync);
         if (!isCurrent()) return;
-        if (change.revision.deleted) {
+        if (change.event == 'deleted') {
           await cancelReminder(note.id!);
           if (!isCurrent()) return;
         }

@@ -12,6 +12,10 @@ class IosImageShareInbox {
   final void Function(Object error)? onImportFailed;
   final void Function(Note note)? onImported;
   final void Function(bool busy)? onBusy;
+
+  /// True once sign-out has begun. It deletes this library with any note just
+  /// saved in it, so the batch must outlive it.
+  final bool Function()? isStopped;
   final _reportedFailures = <String>{};
 
   IosImageShareInbox(
@@ -19,6 +23,7 @@ class IosImageShareInbox {
     this.onImportFailed,
     this.onImported,
     this.onBusy,
+    this.isStopped,
   });
 
   Future<int> importPending() async {
@@ -36,6 +41,7 @@ class IosImageShareInbox {
     var imported = 0;
     Note? latestNote;
     for (final value in batches) {
+      if (isStopped?.call() ?? false) return imported;
       String? id;
       var saved = false;
       try {
@@ -52,11 +58,15 @@ class IosImageShareInbox {
                 )
                 .toList(),
             shareId: id,
+            isCancelled: () => isStopped?.call() ?? false,
           );
           imported++;
         }
         saved = true;
+        if (isStopped?.call() ?? false) return imported;
         await channel.invokeMethod<void>('complete', id);
+      } on SharedImageImportCancelled {
+        return imported;
       } catch (error, stack) {
         AppLogger.error('[ImageShare] Batch import failed', error, stack);
         if (id == null || saved) continue;
@@ -84,6 +94,7 @@ class IosImageShareInbox {
         }
       }
     }
+    if (isStopped?.call() ?? false) return imported;
     if (latestNote != null) onImported?.call(latestNote);
     return imported;
   }

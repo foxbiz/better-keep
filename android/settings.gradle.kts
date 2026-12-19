@@ -27,3 +27,7 @@ plugins {
 }
 
 include(":app")
+
+// Keep the package's Dart and iOS implementation. Its Android 1.8.1 receiver
+// blocks activity attachment and can throw on provider access.
+project(":receive_sharing_intent").projectDir = file("sharing")

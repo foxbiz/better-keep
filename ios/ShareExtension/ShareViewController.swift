@@ -165,9 +165,7 @@ final class ShareViewController: UIViewController {
       do {
         let inbox = try ImageShareInbox.store()
         _ = try inbox.pending()
-        let directory = try inbox.directory(id)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try ImageShareStore.protect(directory)
+        let directory = try inbox.create(id)
         let deadline = Date().addingTimeInterval(60)
         var names: [String] = []
         for (index, provider) in providers.enumerated() {

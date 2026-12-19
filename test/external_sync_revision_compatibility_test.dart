@@ -65,6 +65,22 @@ void main() {
       await adapter.publish(material(b));
     },
   );
+  test('a tombstone read without its parent keeps its identity', () {
+    final tombstone = SyncRevision(
+      kind: SyncEntityKind.note,
+      entityId: 'note',
+      revisionId: 'deleted',
+      modifiedAtMicros: 10,
+      deleted: true,
+      payloadObjectId: null,
+      parentRevisionId: 'parent',
+    );
+    final olderReader = SyncRevision.decode(
+      jsonEncode(tombstone.toJson()..remove('parentRevisionId')),
+    );
+    expect(tombstone.sameContent(olderReader), isTrue);
+    expect(olderReader.sameContent(tombstone), isTrue);
+  });
   for (final ratio in [1.0, 1.5, 1e-7, 1e20]) {
     test(
       'legacy sketch ratio $ratio republishes under its original source revision',

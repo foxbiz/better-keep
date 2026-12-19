@@ -38,6 +38,9 @@
 	"fileNotFound": "Bu dosya bulunamadı.",
 	"fileTooLarge": "Bu dosya çok büyük. 5 MB'tan küçük bir dosya seçin.",
 	"couldNotReadFile": "Bu dosya okunamadı. Başka bir dosya deneyin.",
+	"sharedFilesTooLarge": "Paylaşılan dosyalar çok büyük. Tek seferde en fazla 100 dosya paylaşın: dosya başına 50 MB, toplam 500 MB.",
+	"sharesNotAdded": "{count, plural, other{Önceki paylaşımlar hâlâ işlendiği için {count} paylaşım eklenmedi. Lütfen daha sonra tekrar paylaşın.}}",
+	"unownedShares": "{count, plural, other{Better Keep hangi hesaba ait olduğunu belirleyemediği için önceki {count} paylaşım eklenmedi. Bu cihazı kullanan başka birine ait olabilir. Notlarınıza eklensin mi?}}",
 	"couldNotOpenFile": "Bu dosya açılamadı. Lütfen tekrar deneyin.",
 	"noteSaved": "Not kaydedildi",
 	"untitled": "Başlıksız",
@@ -631,6 +634,7 @@
 	"@noteDuplicated": { "description": "Note duplicated message" },
 
 	"errorSavingNote": "Not kaydedilirken hata oluştu",
+	"noteEditsSavedAsCopy": "Bu not başka bir cihazda değiştirildi, bu yüzden düzenlemeleriniz yeni bir not olarak kaydedildi.",
 	"@errorSavingNote": { "description": "Error saving note message" },
 
 	"notes": "Notlar",

@@ -1271,6 +1271,7 @@ class _RecordingNote extends Note {
 
   @override
   Future<int> delete({
+    String? expectedDraftContent,
     bool trackSync = true,
     ModelChangeOrigin origin = ModelChangeOrigin.local,
   }) async {
@@ -1284,6 +1285,7 @@ class _RecordingNote extends Note {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     savedTitle = title;
     return saves ? 1 : -1;

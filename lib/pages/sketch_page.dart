@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:ui' as ui;
 
+import 'package:better_keep/models/file_sync_track.dart';
 import 'package:better_keep/services/iphone_duo.dart';
 import 'package:better_keep/components/adaptive_popup_menu.dart';
 import 'package:better_keep/components/page_pattern_painter.dart';
@@ -307,6 +308,9 @@ class _SketchPageState extends State<SketchPage>
   bool _isDeleting = false;
 
   late SketchData _sketchData;
+
+  final Map<SketchData, String?> _loadedSources =
+      HashMap<SketchData, String?>.identity();
   int _currentSketchIndex = 0;
   SketchData?
   _pendingNewSketch; // Stores unsaved new sketch when navigating away
@@ -376,6 +380,7 @@ class _SketchPageState extends State<SketchPage>
     _localSketches = List<SketchData>.from(widget.note.sketches);
 
     _sketchData = widget.sketch;
+    _loadedSources[_sketchData] = _sketchData.strokesFilePath;
     // Initialize sketch index from parameter or find it in the list
     // For new sketches (not yet in the list), indexOf returns -1, so we default to 0
     final existingIndex = _localSketches.indexOf(_sketchData);
@@ -508,6 +513,7 @@ class _SketchPageState extends State<SketchPage>
       _currentSourceActivation = activation;
       _currentSketchIndex = index;
       _sketchData = sketch;
+      _loadedSources[sketch] = sketch.strokesFilePath;
       _strokes = List<SketchStroke>.from(sketch.strokes);
       _undoCount = 0;
       _redoStack.clear();
@@ -583,13 +589,8 @@ class _SketchPageState extends State<SketchPage>
     }
 
     if (!_isCurrentActivation(activation)) return;
-    final previewPath = sketch.previewImage;
-    final fs = await fileSystem();
     final previewMissing =
-        previewPath == null ||
-        previewPath.isEmpty ||
-        previewPath.startsWith('http') ||
-        !await fs.exists(previewPath);
+        !await SketchPreviewRepairService.hasLocalPreviewFile(sketch);
     if (!_isCurrentActivation(activation)) return;
     if (!previewMissing) return;
 
@@ -673,6 +674,7 @@ class _SketchPageState extends State<SketchPage>
     localSketches: _localSketches,
     saveToken: _saveGenerations.capture(_sketchData),
     revision: _editRevision,
+    loadedSource: _loadedSources[_sketchData] ?? _sketchData.strokesFilePath,
     onIndexUpdate: (index) {
       if (mounted) setState(() => _currentSketchIndex = index);
     },
@@ -692,26 +694,51 @@ class _SketchPageState extends State<SketchPage>
     }
     if (state.strokes.isEmpty) {
       if (state.note.hasSketch(state.sketchData)) {
-        await state.note.removeSketch(state.sketchData);
+        await state.note.removeSketchIfCurrent(state.sketchData, () async {
+          final unchanged = !await _changedElsewhere(state);
+          _throwIfStale(state);
+          return unchanged;
+        });
       }
       return _SketchSaveResult.saved;
     }
 
     final createdPaths = <String>[];
-    // Persist cleanup intent before switching the pointer. Never delete during
-    // an active session: uploads and editors may still be reading the old file.
-    final retiredSource = state.sketchData.strokesFilePath;
-    if (!kIsWeb && retiredSource != null && retiredSource.isNotEmpty) {
-      await PendingAttachmentSourceCleanupJournal(await AppState.prefs).put(
-        PendingAttachmentSourceCleanupRecord(
-          cleanupId: retiredSource,
-          sourcePath: retiredSource,
-        ),
-      );
-    }
+    SketchData? forked;
+    SketchData? previous;
+    final source = state.sourceAttachment;
+    final convertingImage = source?.type == AttachmentType.image;
+    final sourceImage = source?.image;
     try {
-      await state.note.persistSketchMutation(() async {
+      Future<void> persist() async {
         _throwIfStale(state);
+        if (convertingImage && !state.note.attachments.contains(source)) {
+          throw const NoteEditorBaseChanged();
+        }
+        final fork =
+            !convertingImage &&
+            (state.note.hasSketch(state.sketchData)
+                ? await _changedElsewhere(state)
+                : state.loadedSource != null);
+        if (!kIsWeb && !fork) {
+          final cleanup = PendingAttachmentSourceCleanupJournal(
+            await AppState.prefs,
+          );
+          for (final file in [
+            state.sketchData.strokesFilePath,
+            state.sketchData.previewImage,
+          ]) {
+            if (file == null || file.isEmpty || file.startsWith('http')) {
+              continue;
+            }
+            await cleanup.put(
+              PendingAttachmentSourceCleanupRecord(
+                cleanupId: file,
+                sourcePath: file,
+              ),
+            );
+          }
+        }
         final bodySize = state.canvasSize;
         final pngBytes = await SketchRenderer.renderPng(
           strokes: state.strokes,
@@ -728,17 +755,11 @@ class _SketchPageState extends State<SketchPage>
         _throwIfStale(state);
 
         final fs = await fileSystem();
-        // Reuse existing preview path or create new one (only if valid local path)
-        final existingPreviewPath = state.sketchData.previewImage;
-        String previewPath;
-        if (existingPreviewPath != null &&
-            existingPreviewPath.isNotEmpty &&
-            !existingPreviewPath.startsWith('http')) {
-          previewPath = existingPreviewPath;
-        } else {
-          previewPath = path.join(await fs.documentDir, '${Uuid().v4()}.jpg');
-          createdPaths.add(previewPath);
-        }
+        final previewPath = path.join(
+          await fs.documentDir,
+          '${Uuid().v4()}.jpg',
+        );
+        createdPaths.add(previewPath);
         _throwIfStale(state);
         await _writeSketchFile(
           state.note,
@@ -763,30 +784,57 @@ class _SketchPageState extends State<SketchPage>
           '${Uuid().v4()}.json',
         );
         createdPaths.add(strokesFilePath);
+        var backgroundImage = state.sketchData.backgroundImage;
+        if (fork &&
+            backgroundImage != null &&
+            backgroundImage.isNotEmpty &&
+            !backgroundImage.startsWith('http')) {
+          final bytes = await state.note.readAttachmentForSession(
+            backgroundImage,
+          );
+          _throwIfStale(state);
+          final copy = path.join(
+            await fs.documentDir,
+            '${Uuid().v4()}${path.extension(backgroundImage)}',
+          );
+          createdPaths.add(copy);
+          await _writeSketchFile(state.note, copy, bytes);
+          backgroundImage = copy;
+          _throwIfStale(state);
+        }
         final preparedSketch = SketchData(
           strokes: List<SketchStroke>.from(state.strokes),
           aspectRatio: bodySize.width / bodySize.height,
           backgroundColor: state.paperColor,
           pagePattern: state.pagePattern,
           previewImage: previewPath,
-          backgroundImage: state.sketchData.backgroundImage,
+          backgroundImage: backgroundImage,
           blurredThumbnail: thumbnail,
           strokesFilePath: strokesFilePath,
           strokesContentHash: state.sketchData.strokesContentHash,
           strokesHydrated: true,
         );
         final strokesJson = json.encode(preparedSketch.toStrokesFileJson());
+        final strokesBytes = Uint8List.fromList(utf8.encode(strokesJson));
+        if (!state.note.locked) {
+          preparedSketch.strokesContentHash = FileSyncTrack.computeHash(
+            strokesBytes,
+          );
+        }
         // Await strokes file write - must complete before note save triggers sync
         _throwIfStale(state);
-        await _writeSketchFile(
-          state.note,
-          strokesFilePath,
-          Uint8List.fromList(utf8.encode(strokesJson)),
-        );
+        await _writeSketchFile(state.note, strokesFilePath, strokesBytes);
         _throwIfStale(state);
+
+        if (fork) {
+          state.note.attachments.add(NoteAttachment.sketch(preparedSketch));
+          forked = preparedSketch;
+          return;
+        }
 
         // Publish only after both required files are complete. Locking cannot
         // observe this object until this queued mutation finishes.
+        previous = SketchData()..assignFrom(state.sketchData);
         state.sketchData
           ..strokes = preparedSketch.strokes
           ..backgroundColor = preparedSketch.backgroundColor
@@ -794,30 +842,78 @@ class _SketchPageState extends State<SketchPage>
           ..previewImage = preparedSketch.previewImage
           ..aspectRatio = preparedSketch.aspectRatio
           ..blurredThumbnail = preparedSketch.blurredThumbnail
-          ..strokesFilePath = preparedSketch.strokesFilePath;
+          ..strokesFilePath = preparedSketch.strokesFilePath
+          ..strokesContentHash = preparedSketch.strokesContentHash;
         state.sketchData.markStrokesHydrated();
 
-        if (state.isImageBasedSketch && state.sourceAttachment != null) {
-          state.sourceAttachment!.type = AttachmentType.sketch;
-          state.sourceAttachment!.sketch = state.sketchData;
-          state.sourceAttachment!.image = null;
+        if (convertingImage) {
+          source!.type = AttachmentType.sketch;
+          source.sketch = state.sketchData;
+          source.image = null;
         } else if (!state.note.hasSketch(state.sketchData)) {
           state.note.attachments.add(NoteAttachment.sketch(state.sketchData));
         }
-      });
-    } on _StaleSketchSave {
+      }
+
+      await state.note.persistSketchMutation(
+        persist,
+        rollback: () {
+          if (previous case final prior?) {
+            state.sketchData.assignFrom(prior);
+            if (convertingImage) {
+              source!.type = AttachmentType.image;
+              source.sketch = null;
+              source.image = sourceImage;
+            }
+          }
+        },
+      );
+    } catch (error) {
       await _deleteCreatedSaveFiles(createdPaths);
-      return _SketchSaveResult.cancelled;
+      if (error is _StaleSketchSave) return _SketchSaveResult.cancelled;
+      rethrow;
     }
 
+    if (forked case final fork?) {
+      _loadedSources[fork] = fork.strokesFilePath;
+      final at = state.localSketches.indexOf(state.sketchData);
+      state.localSketches.insert(
+        at < 0 ? state.localSketches.length : at + 1,
+        fork,
+      );
+      if (mounted && identical(_sketchData, state.sketchData)) {
+        setState(() => _sketchData = fork);
+        if (state.revision == _editRevision) _isDirty = false;
+      }
+      state.onIndexUpdate?.call(state.localSketches.indexOf(fork));
+      return _SketchSaveResult.saved;
+    }
     if (!_saveGenerations.isCurrent(state.saveToken)) {
       return _SketchSaveResult.cancelled;
     }
+    _loadedSources[state.sketchData] = state.sketchData.strokesFilePath;
     if (!state.localSketches.contains(state.sketchData)) {
       state.localSketches.add(state.sketchData);
       state.onIndexUpdate?.call(state.localSketches.indexOf(state.sketchData));
     }
     return _SketchSaveResult.saved;
+  }
+
+  static Future<bool> _changedElsewhere(_PendingSaveState state) async {
+    final current = state.sketchData.strokesFilePath;
+    final loaded = state.loadedSource;
+    if (current == loaded) return false;
+    if (current == null || loaded == null) return true;
+    try {
+      final contents = await Future.wait([
+        state.note.readAttachmentForSession(current),
+        state.note.readAttachmentForSession(loaded),
+      ]);
+      return FileSyncTrack.computeHash(contents.first) !=
+          FileSyncTrack.computeHash(contents.last);
+    } catch (_) {
+      return true;
+    }
   }
 
   void _throwIfStale(_PendingSaveState state) {
@@ -844,13 +940,15 @@ class _SketchPageState extends State<SketchPage>
   }
 
   /// Navigate to a different sketch by index
-  Future<void> _navigateToSketch(int index) async {
+  Future<void> _navigateToSketch(int requested) async {
+    var index = requested;
     if (index < 0 || index >= _totalSketches) return;
     if (index == _currentSketchIndex) return;
 
     final savedSketchCount = _localSketches.length;
     final isCurrentlyOnPendingSketch =
         _pendingNewSketch != null && _currentSketchIndex >= savedSketchCount;
+    final target = index < savedSketchCount ? _localSketches[index] : null;
 
     // Only save if there are actual changes (dirty) and has content
     if (_isDirty && _strokes.isNotEmpty) {
@@ -858,6 +956,12 @@ class _SketchPageState extends State<SketchPage>
       // Only clear pending if we just saved the pending sketch (it's now in _localSketches)
       if (isCurrentlyOnPendingSketch) {
         _pendingNewSketch = null;
+      } else if (target == null) {
+        index = _localSketches.length;
+      }
+      if (target != null) {
+        final moved = _localSketches.indexOf(target);
+        if (moved >= 0) index = moved;
       }
     }
     // If on empty pending sketch, keep it stored so we can navigate back
@@ -1097,7 +1201,33 @@ class _SketchPageState extends State<SketchPage>
           saved = await _save();
         }
         if (!saved) {
+          if (!context.mounted) return;
+          final discard =
+              _saveFailed &&
+              await showDialog<bool>(
+                    context: context,
+                    builder: (dialog) => AlertDialog(
+                      content: Text(dialog.l10n.failedToSaveSketch),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(dialog, false),
+                          child: Text(dialog.l10n.cancel),
+                        ),
+                        TextButton(
+                          onPressed: () => Navigator.pop(dialog, true),
+                          child: Text(dialog.l10n.discard),
+                        ),
+                      ],
+                    ),
+                  ) ==
+                  true;
+          if (!context.mounted) return;
           _isClosing = false;
+          if (discard) {
+            _autoSaveTimer?.cancel();
+            _isDirty = false;
+            Navigator.of(context).pop();
+          }
           return;
         }
         if (!mounted || !context.mounted) return;
@@ -2343,7 +2473,10 @@ class _SketchPageState extends State<SketchPage>
 
   Future<bool> _save() => _pageOperations.run(_saveWithinPageQueue);
 
+  bool _saveFailed = false;
+
   Future<bool> _saveWithinPageQueue() async {
+    _saveFailed = false;
     if (_isLegacySketchUnavailable) return true;
     if (_saveGenerations.isDeleted(_sketchData)) return true;
     if (!_isCanvasReady) return !_isDirty;
@@ -2368,8 +2501,9 @@ class _SketchPageState extends State<SketchPage>
       }
       return true;
     } catch (error, stackTrace) {
+      _saveFailed = true;
       AppLogger.error('Error saving sketch', error, stackTrace);
-      if (mounted) {
+      if (mounted && !_isClosing) {
         snackbar(context.l10n.failedToSaveSketch, Colors.red);
       }
       return false;
@@ -2612,6 +2746,7 @@ class _PendingSaveState {
   final List<SketchData> localSketches;
   final SketchSaveToken saveToken;
   final int revision;
+  final String? loadedSource;
   final void Function(int)? onIndexUpdate;
 
   _PendingSaveState({
@@ -2627,6 +2762,7 @@ class _PendingSaveState {
     required this.localSketches,
     required this.saveToken,
     required this.revision,
+    required this.loadedSource,
     this.onIndexUpdate,
   });
 }

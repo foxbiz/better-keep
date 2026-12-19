@@ -39,6 +39,10 @@ class RemoteContentRetryEntry {
       category == RemoteNoteFailureCategory.localApply &&
       errorCode == 'local-attachment-unavailable';
 
+  bool get isLocalChangeRace =>
+      category == RemoteNoteFailureCategory.localApply &&
+      errorCode == 'local-note-changed';
+
   bool get isEncryptionDependency =>
       category == RemoteNoteFailureCategory.decryption &&
       (errorCode == 'e2ee-not-ready' || errorCode == 'umk-unavailable');

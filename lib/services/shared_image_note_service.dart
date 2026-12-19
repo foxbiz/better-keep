@@ -89,10 +89,15 @@ class SharedImageNoteService {
     }
   }
 
-  Future<Note> create(List<SharedMediaFile> images, {String? shareId}) async {
+  /// [isCancelled] is checked before each image and before saving. A cancelled
+  /// import leaves neither a note nor image copies, so it can run again later.
+  Future<Note> create(
+    List<SharedMediaFile> images, {
+    String? shareId,
+    bool Function()? isCancelled,
+  }) async {
     if (images.isEmpty) throw ArgumentError.value(images, 'images');
-    // Android's sharing plugin caches by display name. Collisions have already
-    // overwritten the source by delivery, so importing would save wrong images.
+    // A repeated path could mean one source overwrote another before delivery.
     if (images.map((image) => image.path).toSet().length != images.length) {
       throw const SharedImagePathCollision();
     }
@@ -106,6 +111,9 @@ class SharedImageNoteService {
         ]),
       );
       for (final image in images) {
+        if (isCancelled?.call() ?? false) {
+          throw const SharedImageImportCancelled();
+        }
         late PreparedImageAttachment attachment;
         try {
           final uri = Uri.tryParse(image.path);
@@ -140,6 +148,9 @@ class SharedImageNoteService {
         );
       }
       note.labels = await sharedFileLabel();
+      if (isCancelled?.call() ?? false) {
+        throw const SharedImageImportCancelled();
+      }
       if (await saveNote(note) < 0) {
         throw StateError('Failed to save shared image note');
       }
@@ -167,6 +178,10 @@ class SharedImageImportException implements Exception {
 
   @override
   String toString() => 'Could not import $fileName: $cause';
+}
+
+class SharedImageImportCancelled implements Exception {
+  const SharedImageImportCancelled();
 }
 
 class SharedImagePathCollision extends FormatException {

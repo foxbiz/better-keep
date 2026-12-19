@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:better_keep/services/external_sync/sync_provider_adapter.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:flutter_web_auth_2_platform_interface/flutter_web_auth_2_platform_interface.dart';
@@ -14,17 +16,48 @@ import 'storage_pkce.dart';
 
 const _googleChannel = MethodChannel('com.betterkeep/storage_google');
 
+Future<Uri> _openAuthTab(
+  Uri url,
+  String callbackScheme, {
+  required bool preferChrome,
+}) async {
+  try {
+    final callback = await FlutterWebAuth2.authenticate(
+      url: url.toString(),
+      callbackUrlScheme: callbackScheme,
+      options: FlutterWebAuth2Options(
+        preferEphemeral: false,
+        customTabsPackageOrder: preferChrome
+            ? const ['com.android.chrome']
+            : null,
+      ),
+    );
+    return Uri.parse(callback);
+  } on PlatformException catch (error) {
+    if (error.code == 'CANCELED') throw const StorageAuthorizationCancelled();
+    if (error.code == 'NO_BROWSER' || error.code == 'SECURITY_EXCEPTION') {
+      throw const SyncProviderFailure(SyncProviderFailureKind.unsupported);
+    }
+    rethrow;
+  }
+}
+
 Future<PreparedStorageAuthorization> prepareStorageAuthorization(
   String provider,
-  StorageAuthorizationClient client,
-) async {
+  StorageAuthorizationClient client, {
+  bool useDefaultBrowser = false,
+}) async {
   final exchangeConfig = provider == 'google_drive'
       ? await client.prepareExchange(provider)
       : null;
   final clientId =
       exchangeConfig?['clientId'] as String? ?? dropboxStorageClientId;
   if (clientId.isEmpty) storageConsentRequired();
-  final desktop = Platform.isWindows || Platform.isLinux;
+  final platform = defaultTargetPlatform;
+  final desktop =
+      platform == TargetPlatform.windows || platform == TargetPlatform.linux;
+  final androidDrive =
+      platform == TargetPlatform.android && provider == 'google_drive';
   final hostedRedirect = exchangeConfig == null
       ? hostedStorageRedirect(
           useEmulator: FirebaseEmulatorConfig.isUsingEmulators,
@@ -46,6 +79,7 @@ Future<PreparedStorageAuthorization> prepareStorageAuthorization(
     redirect: hostedRedirect,
     returnUri: callbackEndpoint,
     offline: true,
+    selectGoogleAccount: androidDrive,
   );
   final boundServer = server;
   StreamSubscription<HttpRequest>? subscription;
@@ -95,11 +129,10 @@ Future<PreparedStorageAuthorization> prepareStorageAuthorization(
         }
         result = await callback.future;
       } else {
-        result = Uri.parse(
-          await FlutterWebAuth2.authenticate(
-            url: pkce.authorizationUri.toString(),
-            callbackUrlScheme: callbackEndpoint.scheme,
-          ),
+        result = await _openAuthTab(
+          pkce.authorizationUri,
+          callbackEndpoint.scheme,
+          preferChrome: androidDrive && !useDefaultBrowser,
         );
       }
       operation.requireActive();

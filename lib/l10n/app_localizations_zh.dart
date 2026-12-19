@@ -141,6 +141,31 @@ class AppLocalizationsZh extends AppLocalizations {
   String get couldNotReadFile => '无法读取此文件。请尝试其他文件。';
 
   @override
+  String get sharedFilesTooLarge =>
+      '共享的文件太大。每次最多共享 100 个文件，每个不超过 50 MB，总计不超过 500 MB。';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '仍在处理之前共享的内容，因此有 $count 项共享未添加。请稍后重新共享。',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '有 $count 项之前的共享未添加，因为 Better Keep 无法确定它们属于哪个账号。它们可能来自使用此设备的其他人。要添加到您的笔记吗？',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile => '无法打开此文件。请重试。';
 
   @override
@@ -910,6 +935,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get errorSavingNote => '保存笔记错误';
+
+  @override
+  String get noteEditsSavedAsCopy => '此笔记已在其他设备上更改，因此你的编辑已另存为新笔记。';
 
   @override
   String get notes => '笔记';

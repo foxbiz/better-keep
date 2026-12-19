@@ -154,6 +154,34 @@ class AppLocalizationsEn extends AppLocalizations {
       'This file could not be read. Please try another file.';
 
   @override
+  String get sharedFilesTooLarge =>
+      'These files are too large to share. Share up to 100 files at a time: 50 MB each, 500 MB in total.';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count shares were not added because earlier shares are still being processed. Please share them again later.',
+      one: '1 share was not added because earlier shares are still being processed. Please share it again later.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count earlier shares were not added because Better Keep can’t tell which account they belong to. They may be from someone else who uses this device. Add them to your notes?',
+      one: '1 earlier share was not added because Better Keep can’t tell which account it belongs to. It may be from someone else who uses this device. Add it to your notes?',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile =>
       'This file could not be opened. Please try again.';
 
@@ -955,6 +983,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errorSavingNote => 'Error saving note';
+
+  @override
+  String get noteEditsSavedAsCopy =>
+      'This note changed on another device, so your edits were saved as a new note.';
 
   @override
   String get notes => 'Notes';

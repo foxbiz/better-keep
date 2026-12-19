@@ -340,6 +340,30 @@ void main() {
     );
   });
 
+  test(
+    'a revision deferred by a concurrent local edit is tried again',
+    () async {
+      var attempts = 0;
+      await automatic(
+        attempt: (_) async {
+          attempts++;
+          return const RemoteNoteApplyResult.deferred(
+            RemoteNoteFailureCategory.localApply,
+            'local-note-changed',
+          );
+        },
+      );
+      final retried = await automatic(
+        attempt: (_) async {
+          attempts++;
+          return const RemoteNoteApplyResult.success();
+        },
+      );
+      expect(attempts, 2);
+      expect(retried.disposition, RemoteContentHandlingDisposition.applied);
+    },
+  );
+
   test('ledger reservation survives coordinator recreation', () async {
     await automatic(
       attempt: (_) async => const RemoteNoteApplyResult.retryable(

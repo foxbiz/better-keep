@@ -17,6 +17,7 @@ import 'package:better_keep/l10n/app_localizations.dart';
 import 'package:better_keep/models/label.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/note_sort.dart';
+import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/models/reminder.dart';
 import 'package:better_keep/pages/home/home.dart';
 import 'package:better_keep/pages/home/note_pane.dart';
@@ -920,8 +921,13 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(951, 669);
       addTearDown(tester.view.reset);
+      Note.syncTriggerOverride = () {};
+      addTearDown(() => Note.syncTriggerOverride = null);
       final open = _SlowNote(id: 1, title: 'Before', content: '[]');
-      await tester.runAsync(() => database.insert(Note.model, open.toJson()));
+      await tester.runAsync(() async {
+        await NoteSyncTrack.createTable(database);
+        await database.insert(Note.model, open.toJson());
+      });
       await tester.pumpWidget(_app(const NotePaneHost(child: Home())));
       await _drainDatabaseWork(tester);
       final home = tester.element(find.byType(Home));
@@ -964,6 +970,8 @@ void main() {
         await tester.tap(archive);
         await _drainDatabaseWork(tester);
         expect(open.archived, isTrue);
+        final stored = await tester.runAsync(() => Note.findById(1));
+        expect(stored!.archived, isTrue);
         expect(AppState.selectedNotes, isEmpty);
       } else {
         expect(editor, findsOneWidget);
@@ -1387,6 +1395,7 @@ class _SlowNote extends Note {
     required String content,
     required String plainText,
     bool trackSync = true,
+    String? expectedStoredContent,
   }) async {
     final result = await saving.future;
     if (result >= 0) this.title = title;

@@ -404,10 +404,10 @@ class FileEncryption {
         data[3] == 0x46) {
       return false;
     }
-    // MP3: FF FB or ID3
-    if (data.length >= 3 &&
-        ((data[0] == 0xFF && data[1] == 0xFB) ||
-            (data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33))) {
+    // MP3: ID3, or a frame header that leads to a second one. Two header bytes
+    // alone match one random nonce in 65,536.
+    if ((data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33) ||
+        _startsWithMp3Frames(data)) {
       return false;
     }
     // WAV: RIFF....WAVE
@@ -427,8 +427,8 @@ class FileEncryption {
       return false;
     }
     // JSON: starts with { or [ followed by a valid JSON continuation character.
-    // Two-byte check reduces false negatives from ~0.78% (1/128) to ~0.003%
-    // when encrypted data's random nonce happens to start with { or [.
+    // Those two bytes also match about one random nonce in 2,300, so the whole
+    // file must be text as well. Ciphertext is practically never valid UTF-8.
     if (data.length >= 2 &&
         ((data[0] == 0x7B &&
                 // { followed by: " (key), } (empty obj), whitespace, newline
@@ -454,7 +454,8 @@ class FileEncryption {
                     data[1] == 0x6E ||
                     data[1] == 0x74 ||
                     data[1] == 0x66 ||
-                    (data[1] >= 0x30 && data[1] <= 0x39))))) {
+                    (data[1] >= 0x30 && data[1] <= 0x39)))) &&
+        _isUtf8(data)) {
       return false;
     }
     // UTF-8 BOM followed by JSON opening bracket
@@ -467,6 +468,30 @@ class FileEncryption {
     }
 
     return true;
+  }
+
+  static bool _isUtf8(Uint8List data) {
+    try {
+      utf8.decode(data);
+      return true;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  static bool _startsWithMp3Frames(Uint8List data) {
+    const kilobits = [
+      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0, //
+    ];
+    const sampleRates = [44100, 48000, 32000, 0];
+    if (data[0] != 0xFF || data[1] != 0xFB) return false;
+    final bitrate = kilobits[data[2] >> 4] * 1000;
+    final sampleRate = sampleRates[(data[2] >> 2) & 3];
+    if (bitrate == 0 || sampleRate == 0) return false;
+    final next = 144 * bitrate ~/ sampleRate + ((data[2] >> 1) & 1);
+    return data.length >= next + 2 &&
+        data[next] == 0xFF &&
+        data[next + 1] == 0xFB;
   }
 
   /// Calculates the encrypted size for a given plaintext size.

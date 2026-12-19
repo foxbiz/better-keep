@@ -69,7 +69,7 @@ Non-batch external publication runs at most four note workers per pending page. 
 
 Better Keep is a cross-platform (Android, iOS, macOS, Windows, Web) notes app inspired by Google Keep. Built with **Flutter** (Dart), backed by **Firebase** (Auth, Firestore, Storage, Cloud Functions). Features rich-text editing, E2E encryption, AI audio transcription (Whisper), reminders, sketches, labels, folders, and subscription monetization.
 
-- **Version**: 1.5.1+120
+- **Version**: 1.5.2+122
 - **License**: PolyForm Noncommercial 1.0.0
 - **Publisher**: Foxbiz Software Pvt. Ltd.
 - **Firebase Project**: `better-keep-notes`
@@ -81,6 +81,20 @@ Sign-out checks whether the selected external provider has acknowledged all loca
 Sign-out closes the account and rotates its local file directory. The account_files.<environment>.active preference selects a bk-library-<uuid> directory. A matching .active.backup provides recovery when the primary is unavailable; retired directories are never selected. The .active.rotated marker distinguishes a rotated library from a legacy installation. A completed retirement marker (false) prevents a stale pointer from reopening deleted files. Ambiguous ownership at startup or during file access offers Retry or confirmed sign-out into a fresh directory. Unidentified files are left isolated. Secure browser contexts coordinate sign-out per storage environment and release channel. A competing tab can only reload the resulting library. Normal use in another tab can still keep its database open; environments without Web Locks support single-tab sign-out only. Keep the account gate closed until secure keys and local database files are cleared. Retired entries are removed in the background and retried after interruptions. The first sign-out clears known legacy attachment and cache names from shared roots. New account writers must use the active file system. Preserve inactive environment storage, and verify backup acknowledgements against the selected provider. The Home screen shows one download indicator during a bulk restore and responds to progress preference changes immediately. A failed manual refresh offers Retry in the visible status pill until dismissed or the status changes. A change in failure count alone keeps the pill dismissed. Pulling to refresh during a bulk restore acknowledges the download and waits for it to finish. If the pill is disabled or Home is covered, the matching Retry or View notes action appears in a snackbar.
 
 Authenticated startup is owned by the post-sign-in coordinator. The loading view must not automatically retry sign-in or set an encryption error based on elapsed time. Connection failures show localized connection guidance and an explicit Retry. Approved local sessions open Home automatically while cloud verification is unavailable; startup screens do not offer a redundant Continue Offline action. An interrupted registration with no authoritative device identity must resolve to explicit recovery, and nonauthoritative reads remain retryable rather than caching unfinished initialization. Optional native avatar downloads are bounded, shared between startup and widgets, and run outside required account initialization. Avatar results are account/session guarded and cached under the account library's profile_cache directory without new shared preference writes; pruning never lists the full note directory. Legacy preference paths are published only after checking file existence. Sign-out does not wait for optional avatar I/O; late writers remove their captured retired-account file and best-effort delete its empty retired library without recursion. Avatar URL changes prune only same-account cache files after a replacement is available; legacy shared support roots and unrelated files are preserved.
+
+## Tables on narrow screens
+
+Home cards retain the table-count badge instead of rendering table previews.
+
+Tables are never scaled. Top-level default columns share the editor width
+but are never narrower than 140 dp (`_comfortableColumnWidth` in
+`note_table_embed.dart`); resized columns keep their width. A wider table
+scrolls horizontally: its scrollbar stays visible, the content fades toward
+an edge that hides more (only pinned row numbers stay opaque; without them
+the fade starts at the table edge, because the control gutter scrolls; the
+fade stays mounted so a resize does not remount the scroll view), and selecting a cell scrolls its
+column clear of the row numbers and fades. Nested and static preview tables
+keep the 96 dp minimum and size their columns for the space they have.
 
 ## Home navigation and startup
 
@@ -246,10 +260,14 @@ better-keep/
 │   ├── services/                 # Business logic & platform services
 │   │   ├── external_sync/        # Replica engine, provider adapters, OAuth, encrypted credentials
 │   │   ├── attachment_startup_cleanup.dart # Native reference-aware source maintenance
-│   │   ├── database.dart         # SQLite initialization & migrations (v15)
+│   │   ├── database.dart         # SQLite initialization & migrations (v16)
 │   │   ├── auth_service.dart     # Firebase Auth (1838 lines)
 │   │   ├── note_sync_service.dart
 │   │   ├── note_sync_batch.dart   # Defers the grid and reminders during large initial restores
+│   │   ├── note_content_merge.dart # Three-way editor merge of concurrent note revisions
+│   │   ├── lock_draft_store.dart # Encrypted edits kept while the lock PIN dialog is open
+│   │   ├── note_sync_base.dart   # Per-note shared revision, snapshot and conflict detection
+│   │   ├── note_sync_conflict_resolver.dart # Merges a concurrent remote revision as a new local edit
 │   │   ├── label_sync_service.dart
 │   │   ├── remote_sync_cache_service.dart
 │   │   ├── file_system.dart      # Cross-platform file I/O (conditional imports)
@@ -297,6 +315,7 @@ better-keep/
 │   │   │   ├── e2ee_service.dart        # Coordinator (737 lines)
 │   │   │   ├── device_manager.dart      # X25519 keypair, device approval
 │   │   │   ├── note_encryption.dart     # Encrypt/decrypt notes
+│   │   │   ├── attachment_ciphertext.dart # Open stored attachments, legacy plaintext fallback
 │   │   │   ├── crypto_primitives.dart   # XChaCha20-Poly1305, ECDH
 │   │   │   ├── recovery_key.dart        # Argon2id-based recovery
 │   │   │   └── secure_storage.dart      # Platform-specific key storage
@@ -387,9 +406,9 @@ No named routes or router package. All navigation uses `Navigator.push()` / `Nav
 
 ### Database: SQLite with Manual Migrations
 
-- **Version**: 15 (handled in `database.dart`)
+- **Version**: 16 (handled in `database.dart`)
 - **Tables**: `note`, `label`, `note_image`, `note_recording`, `sketch`, `reminder`, `note_sync_track`, `file_sync_track`, `label_sync_track`, `pending_remote_sync`
-- **External replica tables**: `replica_entities`, `replica_acknowledgements`, `replica_inbox`, `replica_cursors`, `replica_signal_outbox`, `replica_connection_status`, `replica_upload_intents`, `replica_attachment_cache`, `replica_object_sources`, `replica_local_versions`, `replica_write_guard`
+- **External replica tables**: `replica_entities`, `replica_acknowledgements`, `replica_inbox`, `replica_cursors`, `replica_signal_outbox`, `replica_connection_status`, `replica_upload_intents`, `replica_attachment_cache`, `replica_object_sources`, `replica_local_versions`, `replica_write_guard`, `note_sync_base`
 - **Base Model**: `base_model.dart` — all models extend this, get pub/sub events, `toMap()`/`fromMap()`
 - Note content stored as Flutter Quill Delta JSON
 - Locked notes use XOR+SHA-256 encryption via `utils/encryption.dart`
@@ -402,13 +421,19 @@ No named routes or router package. All navigation uses `Navigator.push()` / `Nav
 - Notification taps are persisted until authentication, database, Home, and root navigation are ready. Occurrence-level activation receipts suppress replayed Android launch intents.
 - `ReminderSessionService` fails closed while signed out. Sign-out cancels reminder and device-approval deliveries in one native call. The device-wide notification_delivery_generation fences reminder taps and background actions across accounts. A pending marker is finalized on restart. A failed OS cancellation allows new deliveries; a late successful cancellation triggers reconciliation of current reminders and approval alerts.
 
-### Sync: Local-First, Newest-Wins
+### Local-first sync and concurrent note edits
 
 1. SQLite is source of truth; Firestore is sync medium
-2. Push: fetch remote timestamp → if remote newer, abort push + pull remote; if local newer, push
+2. Before uploading, compare the remote revision with the last shared revision and the local edit. Pull and merge concurrent changes before publishing.
 3. Pull: Firestore live listeners update local DB in real-time
 4. `local_id` mapping prevents duplicates on reinstall
-5. Attachments synced to Firebase Storage (encrypted with UMK when E2EE active)
+5. Attachments synced to Firebase Storage (encrypted with UMK when E2EE active). The stored format has no marker and its random nonce can look like a file signature, so readers use `openStoredAttachment` (`e2ee/attachment_ciphertext.dart`): decryption decides first, and only bytes that fail it may pass as legacy plaintext or PIN content. `FileEncryption.looksEncrypted` alone never decides while a key is available. `isSealedWith` proves that a local file was saved undecrypted, so it is downloaded again; a file proven readable is remembered per key and path for the session, since downloads always write new file names. Unauthenticated remote bytes never replace a readable local file unless a content hash vouches for them
+6. The note editor never writes over a revision it has not seen. It records the stored content it derives from (`_baseStoredContent`); `Note.saveEditorSnapshot(expectedStoredContent:)` refuses the write with `NoteEditorBaseChanged` when the stored row differs (checked again inside the write transaction). The editor then three-way merges (`services/note_content_merge.dart`) and saves the result. Opening a note and remote-sync note events merge the stored revision into the open editor; remote-sync events also refresh the editor's in-memory metadata through `Note.adoptStoredMetadata()` (mutation-ordered), including attachments in authenticated PIN sessions. Metadata and attachment saves preserve stored text and check the row again before committing. A lock change makes metadata actions publish the stored model to listeners. A disposed editor merges its queued snapshots without the UI, each from the last editor text it stored (`_lastStored`), so its own earlier save never counts as another device's edit. The merge is line-based (diff3 over Quill lines): paragraphs changed on one side win, a paragraph changed on both sides keeps both versions, and tables with the same ID merge cell by cell (both reshaped → both tables kept, the local copy with a new ID). The base advances only after the merged text is shown.
+7. Sync never orders concurrent edits by clock alone. `note_sync_base` (`services/note_sync_base.dart`) holds, per note, the last revision this device knows another replica holds (set by `SyncMutationJournal.received` and by `NoteSyncBase.published` after a Firebase push or provider acknowledgement) and a snapshot of the note taken by the journal's note update trigger at the first local edit from it. A local edit is unshared while the journal revision differs from that base; an incoming revision newer than the base then conflicts, whatever its timestamp. Firebase pushes yield to such a remote revision (`NoteSyncBase.remoteSupersedes`) and pulls, remote deletions and external provider passes apply it and then write the merge as a new local edit in the same transaction (`NoteSyncConflictResolver`): content through the editor merge with the snapshot as ancestor (a two-way merge keeping every line when there is no snapshot), metadata field by field, labels and attachments as sets. The apply transaction rechecks for edits made during download. A concurrent edit survives a deletion. A deleted revision never supplies an ancestor snapshot, so two devices keeping their edits retain both versions. External revisions carry an optional `parentRevisionId` (ignored by older clients); a revision whose parent is the parent of this device's own published edit is a sibling, merged by the side whose revision orders lower, and the engine captures merged edits before publishing. Notes without a recorded base (before v16, until first synced) and locked notes keep newest-wins ordering. `note_sync_base` also keeps `sent` (the ids of up to eight revisions this device captured for upload, with the fields of the newest three, written by `NoteSyncBase.captured` and kept by `received`; an edit published after its fields were dropped keeps its parent's snapshot as the ancestor) and `parent_snapshot`: even the first upload retains its captured fields with an empty revision ID until acknowledgement. Publishing snapshots the fields actually sent, so an edit made during an upload merges against the published edit, and a revision this device sent is never a conflict when it returns. A snapshot is the merge ancestor only when the incoming revision is known to derive from it: its parent is the base (or reaches it through known revisions), its parent is this device's own published parent (sibling), or the store is linear (Firebase pulls pass `linear: true`, because pushes yield to newer server revisions). Otherwise, such as an older client's revision without a parent or one that branched before this device's last publish, the merge is two-way and keeps both sides. Attachments are identified by id or portable fields (never the device-local path), look-alike attachments without ids by their order among equals and each one both sides hold merges against its ancestor: a one-sided change wins, a removal holds unless the other side changed the attachment, and an attachment changed on both sides keeps the incoming version. "Changed" means different portable fields or different file contents (files are hashed when their paths differ from the ancestor's, and only for attachments this device changed or removed), because a stored hash can predate an edit; the sketch page now sets `strokesContentHash` from the bytes it writes for unlocked notes. An unreadable file compares by path, so an ancestor file removed by cleanup makes that side count as changed. Locked notes keep no merge content: the journal update trigger skips snapshots when either side of the update is locked and clears `note_sync_base` content, `parent_snapshot` and `sent` when a note becomes locked; captured locked rows keep only their revision id, and first use of the table per database replaces older triggers and clears content kept for notes already locked. Metadata-only changes (pin, color, labels, archive, read-only) go through `Note.updateMetadata`, which re-reads the stored row inside the mutation queue, never writes this instance's title, content or attachments, and takes the shown change back if it cannot be stored (it reports a rejected change itself; callers report thrown errors); metadata adoption keeps held attachment objects and unsaved ids, and copies the stored data into the image, sketch or recording object a held attachment already has (`assignFrom`), because open viewers and sketch pages find it by identity. A local `save()` refuses to write when the stored lock state differs from the instance's, so an open editor never undoes a lock made elsewhere; `lock` refuses a row already locked and lock removal a row already unlocked. The sketch page remembers the strokes file it loaded for each sketch; if the sketch took a file with different contents meanwhile (saved elsewhere), its drawing is saved as a new sketch with its own files (strokes, preview and a copy of any background) instead of replacing that change. Removing a sketch never deletes files at once: its files go to `PendingAttachmentSourceCleanupJournal`, and startup cleanup deletes them only when no stored note refers to them, because recovery copies and duplicates can share files. Clearing rechecks the drawing inside the mutation queue. Save failures roll back the sketch and its files, and Back offers Cancel or Discard. Paths alone do not count, because external sync materializes unchanged files at new paths. Locking and removing a lock write the note's stored sync identity (a new note gets one); writing the row without it used to journal the identity as deleted. `SyncMutationJournal.restoreLostNoteIdentities` runs at every database open and restores such identities from the journal (only a deletion journaled after the note was created, since an earlier one belongs to a previous note with the same local id) or else Firebase sync tracking, unless another note holds them, and queues restored notes for Firebase upload. Remote merges into an open editor stay out of its undo history and do not take focus. The checklist editor saves against its last persisted content and shows its changed-elsewhere banner when refused; when the note became unreadable it returns its edits marked `unsaved`, and the note editor saves them as a copy. If the stored note becomes unreadable to an open editor (for example locked on another device), a pending lock protects the recovery copy with the chosen PIN from its first write. Otherwise unlocked edits are saved as a new note with copies of its attachments (same ids, own files, `NoteEditorActionService.copyAttachments`); a locked note's edits are saved as a new note locked with the same PIN, without attachments and the whole editor becomes read-only: title, toolbar, attachments and checkboxes. Editing stops before the copy is made, and the copy takes a fresh snapshot, so nothing typed meanwhile is lost; a copy whose save reports failure but whose row exists (found by sync identity, since a failed save clears the local id) counts as recovered; copied files are deleted only when the copy has no stored row. Checkboxes, Read Only and Lock are off while the copy is being made, not only after. After recovery the menu hides Read Only and Lock, recordings cannot be deleted or renamed, images only preview, and sketches and checklist editors do not open. A table reshaped on one side and resized on the other keeps both tables. Concurrent title edits keep one title (local in the editor merge, remote in a two-way merge).
+
+While the PIN dialog is open, unsaved edits are never written as plain text. `LockDraftStore` (`services/lock_draft_store.dart`) keeps them in the `lock_draft` table of the account database (created on first use, no schema version), sealed with a key derived from the UMK and the draft ID; without the UMK nothing is written. The lock commit deletes the draft in its own transaction (`Note.lock(draftId:)`), and any other successful save deletes it afterwards. Home restores drafts left by an earlier process: merged into the unlocked note, or saved as a new note when the note was new, is gone or was locked elsewhere. A draft that cannot be decrypted or saved stays for the next start. Drafts of the running process are never restored. Web writes no drafts, because another tab cannot tell whether the dialog is still open.
+
+Locking an open editor commits its unsaved snapshot and PIN protection together. Lock changes validate the stored source before preparing files and recheck the row before commit. Guarded writes reject a different sync identity at the same local ID. Automatic cleanup of an unchanged to-do draft compares the full editor Delta and rechecks the stored draft before deleting it.
 
 ### External Sync and Large Libraries
 
@@ -443,6 +468,8 @@ import 'file_system_stub.dart' if (dart.library.io) 'file_system_io.dart' if (da
 ```
 
 `config.dart` caches platform detection: `isDesktop`, `isMobile`, `isWeb`, `isAlarmSupported`.
+
+Stored iOS attachment paths name the app container they were written in, which changes after reinstall or update. Resolve them with `FileUtils.fixPath` before any existence check, read or delete; sketch preview checks and cleanup go through `SketchPreviewRepairService.localFileExists`/`hasLocalPreviewFile`, so opening a sketch does not regenerate an existing preview.
 
 ### Theming
 
@@ -540,7 +567,7 @@ npm run release
 
 ---
 
-## Database Schema (SQLite v15)
+## Database Schema (SQLite v16)
 
 ```sql
 note: id, local_id, title, content (Quill Delta JSON), labels (comma-separated),
@@ -556,6 +583,9 @@ note_sync_track: id, note_id, synced, updated_at
 file_sync_track: id, attachment_id, attachment_type, synced, ...
 label_sync_track: id, label_id, synced, updated_at
 pending_remote_sync: id, item_id, item_type, operation, ...
+note_sync_base: entity_id (PK), revision_id, modified_at_micros, deleted, own_parent_id,
+      snapshot, title, content, labels, color, locked, pinned, trashed, archived,
+      read_only, completed, reminder, attachments, parent_snapshot, sent
 ```
 
 ---
@@ -588,12 +618,30 @@ pending_remote_sync: id, item_id, item_type, operation, ...
 
 ## External sync and release boundaries
 
+- Concurrent text merges combine non-overlapping line edits in document order,
+  including edits to adjacent paragraphs. An edited note survives a concurrent
+  move to Trash; only two trashed sides keep a conflict result trashed. The surviving
+  edit retains its pin, archive and read-only state instead of Trash's derived
+  metadata changes. New merge
+  revisions advance past both source revisions even when the local clock is ahead.
+- Guarded editor snapshots retain the checked stored metadata, so a text save
+  cannot revert a remote pin, label or attachment update. Retry and disposed-editor
+  merges also adopt stored metadata before saving their combined text.
+- Upgrading v12–v15 to v16 seeds merge bases for current revisions already
+  acknowledged by an external provider or marked synced in Firebase tracking.
+  Pending revisions without matching acknowledgement are not marked shared.
+- `NOTE_MERGE_QA=true` selects the native conflict matrix in
+  `integration_test/external_sync_platform_test.dart`: real platform storage and
+  crypto with isolated Drive/Dropbox HTTP fixtures, including repeated idle passes.
+  It does not authenticate with a live provider or replace live-account acceptance.
+
 - Drive, Dropbox, Nextcloud and WebDAV use a shared replica engine with independent provider acknowledgements, cursors and retry state. Switching providers must not reuse another provider's acknowledgement.
-- SQLite v15 adds `replica_local_versions.change` (created/edited/trashed/restored/archived/unarchived/deleted, written by the journal triggers; upgrades from v12–v14 drop and reinstall them) plus indexes on `replica_local_versions(kind, local_id)` and `replica_acknowledgements(scope, kind, entity_id, revision_id)`; the v15 upgrade also creates any missing replica tables. Upload progress carries the change shared by every pending note (`NoteTransfer.change`) and the pill names it, e.g. "Archiving notes"; mixed or unrecorded changes say "Saving changes". Built-in Firebase uploads read the same journal by local note ID. SQLite v14 adds `replica_upload_intents` to resume interrupted outgoing work for each account, library and connection generation. SQLite v13 retains the v12 local mutation journal and replica tables and adds `replica_cursors.checked_notes`. A non-null count (including the migration default 0) means discovery is incomplete; null means discovery finished and pending downloads can resume first. Each page and checkpoint commit together. On a listing failure, valid staged notes are applied before the original failure is reported; cancellation never starts fallback work. Slow partial scans still finish discovery before normal downloads so their totals remain stable. Built-in Firebase sync keeps its existing remote format, with transactional version checks; concurrent pushes are bounded and drain before teardown.
+- SQLite v16 adds `note_sync_base` and reinstalls the journal triggers so note updates snapshot the shared revision (see sync item 7). SQLite v15 adds `replica_local_versions.change` (created/edited/trashed/restored/archived/unarchived/deleted, written by the journal triggers; upgrades from v12–v14 drop and reinstall them) plus indexes on `replica_local_versions(kind, local_id)` and `replica_acknowledgements(scope, kind, entity_id, revision_id)`; the v15 upgrade also creates any missing replica tables. Upload progress carries the change shared by every pending note (`NoteTransfer.change`) and the pill names it, e.g. "Archiving notes"; mixed or unrecorded changes say "Saving changes". Built-in Firebase uploads read the same journal by local note ID. SQLite v14 adds `replica_upload_intents` to resume interrupted outgoing work for each account, library and connection generation. SQLite v13 retains the v12 local mutation journal and replica tables and adds `replica_cursors.checked_notes`. A non-null count (including the migration default 0) means discovery is incomplete; null means discovery finished and pending downloads can resume first. Each page and checkpoint commit together. On a listing failure, valid staged notes are applied before the original failure is reported; cancellation never starts fallback work. Slow partial scans still finish discovery before normal downloads so their totals remain stable. Built-in Firebase sync keeps its existing remote format, with transactional version checks; concurrent pushes are bounded and drain before teardown.
 - Free supports manual external sync. Lite/Pro add automatic external updates. Pro is required for built-in uploads, not downloads. Paused built-in sync still downloads notes, media, labels and ordering on every plan. `firebaseDownloads` in the confirmed sync preference prevents an external-provider pause/clear from silently attaching Firebase; legacy missing values retain built-in recovery. Deploy its rules and the Functions clear-selection writer before the client. Local unsynced edits remain queued.
 - New local note IDs are reserved through the shared Note allocator by save, lock, and external restore. The restore path retains its sync-tracking maximum and existing-identity reuse rules. IDs are opaque, not timestamps; the process reservation can advance beyond the clock across rollbacks/account switches. Use created_at for creation time. Firebase incoming IDs remain hints: row and sync-track ownership are checked before attachment preparation and again inside the commit. Identity collisions retry through ID resolution instead of replacing a different local note.
 - Device-list rendering uses `UserDevicesSection` for the compact three-row profile list and full device route. Main-device authorization remains in the existing device manager.
 - Credentials are encrypted on the client with purpose-derived user keys. The OAuth exchange function sees tokens transiently, but does not persist or log them. Notes, media and master keys remain end-to-end encrypted.
+- Android Drive consent prefers Chrome's regular Auth Tab with Custom Tabs fallback and asks Google to show the account chooser. After dismissal, tapping Connect again in that dialog uses the system browser preference with fresh offline PKCE. Closing the tab leaves selection unchanged. A saved grant's reconnect requirement survives cancelled consent and failed retries, including disconnect, until authorization or a later action succeeds or the connection changes. Consent failures appear only in the dialog and never mark a saved or replacement grant; a rejected non-shareable Drive grant keeps the dialog's shared-setup guidance, including when it is reopened before the next action. Sync headings use single-line ellipsis. OAuth actions stack when needed to keep Connect and Continue in browser on one line. Disconnect confirmations identify the provider separately in the scrollable content.
 - On iOS, a durable install marker in Library/BetterKeepInstallation survives account sign-out but not uninstall. Missing legacy launch preferences alone never justify clearing Keychain identities: scoped account preferences or existing local databases/library directories preserve them. An unreadable/corrupt install marker or a failed filesystem/plugin library probe is uncertain evidence: it never authorizes deleting keys. Without existing account/library evidence, the app signs out only and repairs the marker. Key deletion, sign-out, and durable-marker persistence failures still require Retry. Confirmed fresh installs clear both local key scopes and sign out before authenticated writers start. The durable marker is committed before new sign-in; failure of the secondary legacy preference write does not block startup or cause repeated resets.
 - Empty restored libraries show startup verification progress while their keys are usable; populated libraries keep the status pill. "Checking Notes" is reserved for discovery without an existing provider checkpoint; resumed scans, later scans and label/order checks say "Syncing". Manual refresh coalesces and waits up to 30 seconds for local startup and provider readiness independently of Firebase availability, retries recoverable initialization once, joins a restore that starts while queued, and offers a working Retry if readiness stalls. Offline/account changes cancel quietly; actual sign-in/approval requirements take precedence over transfer feedback. Disabling progress hides placeholder text while retaining the loading animation. Unconfirmed/off/built-in provider selection does not manufacture external-provider progress.
 - Approved browser device identity can survive reload in IndexedDB. The unwrapped master key and pending pairing secrets live in memory. Approved browsers can open the matching local library offline after a cold start. Cloud transfers require online approval verification. A read-only legacy WEB_STORAGE_KEY decoder preserves existing users until a recovery passphrase is saved; never rotate/remove that compatibility value prematurely.
@@ -620,11 +668,70 @@ with `integration_test/storage_emulator_lan_test.dart` and a LAN EMULATOR_HOST;
 the fixture uses a separate demo project and cleans up its test objects/users.
 
 Android SEND/SEND_MULTIPLE image/* shares create one image note per batch.
-The Android sharing plugin caches by display name: repeated source paths in one
-batch are rejected before import, with a message to share images individually,
-to avoid silently saving overwritten images. Distinct paths with matching filenames
-remain valid. This does not repair the upstream cache or guarantee isolation
-between overlapping share deliveries.
+`android/settings.gradle.kts` selects `android/sharing` for the Android side of
+receive_sharing_intent 1.8.1. It reads granted content URIs off the main thread,
+one share at a time, isolates cache paths by batch and index and rejects unreadable
+batches. A provider that makes no progress for six 10-second checks is abandoned:
+that share reports `share_unavailable` and its late files are discarded. Any file share
+still reading after 30 checks (about five minutes) ends the same way. An abandoned
+reader cannot be interrupted, so limits are process-wide: four reader threads, two per
+provider. Further file shares fail with `providers_stalled` until a reader returns;
+text shares need no reader. At most 16 shares are held; later ones are only counted
+and reported as one `queue_full` error whose details hold the number rejected.
+A share may hold 100 files of 50 MiB; unfinished shares together have a 500 MiB budget.
+`too_large` means the share itself exceeds a limit, `queue_full` that unfinished shares
+leave no room. Each has its own localized message.
+`ShareStore` keeps accepted shares in `noBackupFilesDir/shares` until Dart acknowledges
+them, so they survive process death: text is stored before `onNewIntent`/launch handling
+returns, files once copied (atomic rename). Delivery carries the share id in
+`SharedMediaFile.message`. Dart calls `begin` (counts attempts; null = already finished),
+saves the note with the share id as its unique `sync_id`, then `complete` (a receipt is
+written before deletion) or `retry` (offered again on the next check). Invalid content is
+finished at once; other failures get three attempts. Never acknowledge before the note is
+stored. Shares still being copied, or whose error Dart has not seen, are saved as intents
+under the same id in the activity state, which replaces the launch intent on restore.
+Sign-out never deletes unfinished shares. Each records its `owner`: the library it
+arrived in (`<scope>/<currentAccountFileGeneration>`) and that library's `user_uid`.
+The owner is fixed on arrival, so a copy that ends after sign-out keeps the old one.
+Dart names the open library (`owner`) before it reads or begins shares; until then
+nothing is delivered. A share with an account is delivered only to that account, in any
+later library; one without only to its own library, and it takes the account that signs
+in there. Shares of others stay untouched on disk, are not counted in the limits and
+make `begin` return 0. Shares without a provable owner (no or damaged `owner` file, or a
+signed-out library since replaced) are offered to the signed-in user, who alone can add
+them (`unowned`/`adopt`); a failed Add is offered again. `AuthService._performSignOut` first awaits
+`IntentHandlerService.pauseForSignOut`, which seals unnamed arrivals and waits for the
+current import; that share is released (`interrupt`), not completed. Image imports check
+for sign-out before each image and before saving (`SharedImageNoteService.create`
+`isCancelled`), so sign-out waits for at most one image and a stopped batch leaves no note. Never name a library
+from memory, or while sign-out runs. iOS follows the same rules; see below.
+Only an engine whose Dart side asks for shares recovers stored ones. Launches from
+Recents never import their old intent. Files are plaintext in app-private storage until
+finished. A text/Markdown file counts as finished when its preview opens.
+A generic provider type (`application/octet-stream` or a wildcard) yields to the sender's
+type. File names are shortened to 200 UTF-8 bytes and keep their extension.
+Run `./gradlew :receive_sharing_intent:testDebugUnitTest` in android and
+`test/android_share_recovery_test.dart`.
+
+Whisper checks model size and SHA-256 off the UI isolate before first use and
+after changes. Downloads replace the final file only after verification;
+a `.part` file left by an earlier process is removed once per path, and
+`WhisperModelFile.save` waits for that cleanup before opening the file.
+The audio recorder fixes its format and transcription mode at start. While the model
+is still being verified it records Whisper-compatible WAV and confirms the result on
+stop, so Whisper never receives an M4A file.
+After stop it waits at most 30 seconds for that check and, for a transcript, two minutes
+plus twice the recording length. It then reports a failed transcription and the
+recording can be saved without text. `WhisperService.transcribe` throws when the model
+or native request fails and returns null only for silence or cancellation, so the
+dialog never reports a failure as "No speech detected". A request abandoned in the queue never starts;
+a native call already running cannot be cancelled and still blocks later ones.
+Model downloads fail after 60 seconds without data.
+`android/whisper` guards null model loads in the build copy of the 1.0.1 C++
+bridge. Review this guard when upgrading the plugin. To run its host regression,
+configure CMake with `-S android/whisper -B <build> -DWHISPER_SRC_DIR=<package>/src`,
+then run `cmake --build <build>` and `ctest --test-dir <build>`.
+
 iOS
 ShareExtension queues images in group.io.foxbiz.betterKeep.imageShare; the app
 imports after startup services and a UI frame (with a five-second frame watchdog),
@@ -641,15 +748,19 @@ ios/Shared/ImageShareInbox.swift owns the inbox and bounded provider transfer.
 Temporary App Group originals use complete iOS Data Protection and are excluded
 from backups, but are not encrypted with the app's local-data key. Import writes
 owned copies through the normal attachment encryption pipeline. Cleanup runs on
-inbox access: incomplete batches expire after one hour, all batches after seven
-days. Three explicit invalid-input failures (FormatException, including its
+inbox access: incomplete batches expire after one hour; quarantined batches, and the
+open library's unreadable ones, after seven days. Complete batches never expire,
+because their account may return. Each batch records its owner (`owner.json`) before
+any image is copied. The extension runs without the app, so it reads the open library
+from `owner.json` in the inbox root. Dart writes that file through `owner` and
+`pauseForSignOut` removes it (`seal`) before anything of the library is deleted; a
+sign-out that cannot remove it stops with Retry. A batch shared without it is unowned.
+`pending` returns only the open library's batches; `unowned`/`adopt` work as on Android. Three explicit invalid-input failures (FormatException, including its
 SharedImageImportException wrapper) quarantine a batch; users can share again.
-I/O, session cancellation, and unknown failures remain retryable within the
-retention window and notify once per batch per process. Local imports also work
+I/O, session cancellation, and unknown failures remain retryable and notify once per batch per process. Local imports also work
 while signed out; the cloud-operation guard is not a login requirement.
 Native inbox reads distinguish missing from unreadable metadata; unreadable
-batches remain retryable without blocking other ready shares. The seven-day
-retention still applies. Extension progress says “Saving images…” during copying
+batches remain retryable without blocking other ready shares. Extension progress says “Saving images…” during copying
 and “Opening Better Keep…” only during handoff.
 No background expiration is guaranteed if neither app nor extension is opened.
 `npm test image-share` runs Dart regressions, native Swift tests on macOS, and

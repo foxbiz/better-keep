@@ -44,7 +44,8 @@ import 'package:better_keep/models/note_table.dart';
 import 'package:better_keep/models/sketch.dart';
 import 'package:better_keep/services/sketch_preview_generator.dart';
 import 'package:better_keep/services/reminder_coordinator.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:better_keep/services/sketch_strokes_file_service.dart';
 import 'package:better_keep/services/file_system.dart';
 import 'package:better_keep/services/note_sort_service.dart';
@@ -83,6 +84,10 @@ import 'package:sqflite/sqflite.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  if (const bool.fromEnvironment('NOTE_MERGE_QA')) {
+    _registerConcurrentMergeTests();
+    return;
+  }
   if (const bool.fromEnvironment('DRIVE_RESTORE_BENCHMARK')) {
     _registerDriveRestoreBenchmark();
     return;
@@ -895,6 +900,272 @@ void main() {
   );
 }
 
+void _registerConcurrentMergeTests() {
+  for (final provider in ['dropbox', 'drive']) {
+    testWidgets('native concurrent merge matrix: $provider', (tester) async {
+      initializeDb();
+      final backend = OfflineFirebase()..configure();
+      final oldTrigger = Note.syncTriggerOverride;
+      Note.syncTriggerOverride = () {};
+      await AppState.init();
+      final files = await fileSystem();
+      final root = p.join(
+        await files.documentDir,
+        'merge-qa-${DateTime.now().microsecondsSinceEpoch}',
+      );
+      final replicas = <_Replica>[];
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        Note.syncTriggerOverride = oldTrigger;
+        for (final replica in replicas) {
+          await replica.session.close();
+          replica.client.close();
+          await replica.db.close();
+          await deleteDatabase(replica.db.path);
+        }
+        await _deleteTestFiles(files, root);
+        FirebaseSyncPreference.instanceOverride = null;
+        backend.firebaseSync.dispose();
+        FirebaseBackend.resetForTesting();
+        await backend.auth.changes.close();
+        await backend.firestore.events.close();
+      });
+      for (final scenario in [
+        'different cells',
+        'same cell',
+        'new row',
+        'paragraphs',
+        'open editor',
+        'close editor',
+        'trash',
+        'delete',
+        'locked',
+      ]) {
+        final server = DropboxHttpFixture();
+        final drive = provider == 'drive' ? DriveHttpFixture() : null;
+        final editorCase = scenario.endsWith('editor');
+        final a = await _Replica.create(
+          files,
+          p.join(root, '$scenario-a'),
+          server,
+          drive: drive,
+          uid: 'merge-$scenario',
+          notifyModels: editorCase,
+        );
+        final b = await _Replica.create(
+          files,
+          p.join(root, '$scenario-b'),
+          server,
+          drive: drive,
+          uid: 'merge-$scenario',
+        );
+        replicas.addAll([a, b]);
+        final isTable = [
+          'different cells',
+          'same cell',
+          'new row',
+        ].contains(scenario);
+        String text(String first, String last) => jsonEncode([
+          {'insert': '$first\nMiddle\n$last\n'},
+        ]);
+        String table(Map<String, String> cells, {int rows = 3}) => jsonEncode([
+          {
+            'insert': {
+              NoteTableData.type: {
+                'id': 'native-table',
+                'rows': rows,
+                'columns': 2,
+                'cells': {
+                  for (final cell in cells.entries)
+                    cell.key: [
+                      {'insert': '${cell.value}\n'},
+                    ],
+                },
+              },
+            },
+          },
+          {'insert': '\n'},
+        ]);
+        final base = isTable
+            ? table({})
+            : scenario == 'locked'
+            ? 'opaque-base'
+            : text('Intro', 'End');
+        await a.db.insert('note', {
+          'id': 1,
+          'sync_id': 'qa-note',
+          'title': 'Merge QA',
+          'content': base,
+          'locked': scenario == 'locked' ? 1 : 0,
+          'attachments': '[]',
+          'created_at': '2026-01-01T00:00:00Z',
+          'updated_at': '2026-01-01T00:00:00Z',
+        });
+        await a.sync();
+        await b.sync();
+        final navigator = GlobalKey<NavigatorState>();
+        QuillController? editor;
+        AppState.db = a.db;
+        if (editorCase) {
+          final note = await Note.fromJsonAsync(
+            Map<String, dynamic>.from(await a.row()),
+          );
+          await tester.pumpWidget(
+            MaterialApp(
+              navigatorKey: navigator,
+              localizationsDelegates: [
+                ...AppLocalizations.localizationsDelegates,
+                FlutterQuillLocalizations.delegate,
+              ],
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: const SizedBox(),
+            ),
+          );
+          unawaited(
+            navigator.currentState!.push(
+              MaterialPageRoute<void>(builder: (_) => NoteEditor(note: note)),
+            ),
+          );
+          await tester.pumpAndSettle();
+          editor = tester
+              .widget<QuillEditor>(find.bySubtype<QuillEditor>().first)
+              .controller;
+          editor.replaceText(0, 5, 'Local', null);
+        }
+        if (!editorCase) {
+          await a.db.update('note', {
+            'content': isTable
+                ? table({'0:0': 'Local'}, rows: scenario == 'new row' ? 4 : 3)
+                : scenario == 'locked'
+                ? 'opaque-local'
+                : text('Local', 'End'),
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          });
+        }
+        if (scenario == 'locked') {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        if (scenario == 'delete') {
+          await b.db.delete('note');
+        } else if (scenario == 'trash') {
+          await b.db.update('note', {
+            'trashed': 1,
+            'read_only': 1,
+            'pinned': 0,
+            'archived': 0,
+          });
+        } else {
+          await b.db.update('note', {
+            'content': isTable
+                ? table({scenario == 'same cell' ? '0:0' : '2:1': 'Remote'})
+                : scenario == 'locked'
+                ? 'opaque-newest'
+                : text('Intro', 'Remote'),
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          });
+        }
+        if (!editorCase) await a.sync();
+        await b.sync();
+        await a.sync();
+        if (editorCase) {
+          if (scenario == 'close editor') {
+            unawaited(navigator.currentState!.maybePop());
+          }
+          for (var frame = 0; frame < 30; frame++) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          if (scenario == 'open editor') {
+            expect(
+              editor!.document.toPlainText(),
+              allOf(contains('Local'), contains('Remote')),
+            );
+            unawaited(navigator.currentState!.maybePop());
+          }
+          for (
+            var frame = 0;
+            frame < 100 && find.byType(NoteEditor).evaluate().isNotEmpty;
+            frame++
+          ) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          expect(find.byType(NoteEditor), findsNothing);
+          final reopened = await Note.fromJsonAsync(
+            Map<String, dynamic>.from(await a.row()),
+          );
+          unawaited(
+            navigator.currentState!.push(
+              MaterialPageRoute<void>(
+                builder: (_) => NoteEditor(note: reopened),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            tester
+                .widget<QuillEditor>(find.bySubtype<QuillEditor>().first)
+                .controller
+                .document
+                .toPlainText(),
+            allOf(contains('Local'), contains('Remote')),
+          );
+          unawaited(navigator.currentState!.maybePop());
+          for (
+            var frame = 0;
+            frame < 100 && find.byType(NoteEditor).evaluate().isNotEmpty;
+            frame++
+          ) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          expect(find.byType(NoteEditor), findsNothing);
+          await a.sync();
+          await b.sync();
+          await a.sync();
+        }
+        final result = (await a.row())['content'] as String;
+        if (scenario == 'locked') {
+          expect(result, 'opaque-newest');
+        } else {
+          expect(result, contains('Local'));
+          if (!['trash', 'delete'].contains(scenario)) {
+            expect(result, contains('Remote'));
+          }
+          expect((await a.row())['trashed'], 0);
+          expect((await a.row())['read_only'], 0);
+        }
+        if (isTable) {
+          expect(
+            (jsonDecode(result) as List).where((op) => op['insert'] is Map),
+            hasLength(scenario == 'new row' ? 2 : 1),
+          );
+        }
+        final count = drive?.files.length ?? server.files.length;
+        for (var pass = 0; pass < 3; pass++) {
+          for (final replica in [a, b]) {
+            await replica.sync();
+            expect((await replica.row())['content'], result);
+            expect(
+              await replica.session.engine.store.pending(
+                replica.adapter.connectionId,
+              ),
+              isEmpty,
+            );
+          }
+        }
+        expect(drive?.files.length ?? server.files.length, count);
+        debugPrint(
+          'MERGE QA PASS: $provider $scenario; both replicas stable after three idle passes',
+        );
+      }
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: Text('$provider merge matrix passed')),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }, timeout: const Timeout(Duration(minutes: 5)));
+  }
+}
+
 void _registerDriveRestoreBenchmark() {
   const count = int.fromEnvironment('DRIVE_RESTORE_NOTES', defaultValue: 1040);
   testWidgets('Drive restores $count notes with bounded requests', (
@@ -1039,10 +1310,17 @@ Future<void> _automaticMatrix(WidgetTester tester) async {
   // Matches functions/test/support/seedAutomaticSync.cjs. All credentials and
   // encryption material here are public disposable fixtures, never app secrets.
   const uid = 'automatic-sync-qa';
-  const options = FirebaseOptions(
-    apiKey: 'fake-api-key',
-    appId: '1:123:web:automatic-sync-qa',
-    messagingSenderId: '123',
+  final platform = kIsWeb
+      ? 'web'
+      : switch (defaultTargetPlatform) {
+          TargetPlatform.iOS || TargetPlatform.macOS => 'ios',
+          TargetPlatform.android => 'android',
+          _ => 'web',
+        };
+  final options = FirebaseOptions(
+    apiKey: 'A00000000000000000000000000000000000000',
+    appId: '1:1234567890:$platform:0123456789abcdef01234567',
+    messagingSenderId: '1234567890',
     projectId: 'demo-better-keep-signals',
   );
   final apps = <FirebaseApp>[];
@@ -1077,7 +1355,7 @@ Future<void> _automaticMatrix(WidgetTester tester) async {
     final auth = FirebaseAuth.instanceFor(app: app);
     await auth.useAuthEmulator('127.0.0.1', 39099);
     final db = FirebaseFirestore.instanceFor(app: app);
-    db.useFirestoreEmulator('127.0.0.1', 38183, automaticHostMapping: false);
+    db.useFirestoreEmulator('127.0.0.1', 38183);
     db.settings = const Settings(persistenceEnabled: false);
     final signedIn = await auth.signInWithEmailAndPassword(
       email: 'automatic-sync-qa@example.test',

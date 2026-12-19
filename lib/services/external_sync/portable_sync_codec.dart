@@ -77,6 +77,12 @@ class PortableSyncCodec {
       'pagePattern',
     ],
   };
+
+  static Map<String, List<String>> get portableAttachmentFields =>
+      _attachmentFields;
+
+  static Map<String, List<String>> get localFileFields => _fileFields;
+
   static const _fileFields = {
     'image': ['src'],
     'audio': ['src'],
@@ -405,6 +411,7 @@ class PortableSyncCodec {
       payloadObjectId: revision.payloadObjectId,
       blobIds: revision.blobIds,
       contentFingerprint: _fingerprint(payload, cipher),
+      parentRevisionId: revision.parentRevisionId,
       legacyContentFingerprints: _legacyFingerprints(payload, cipher),
     );
   }

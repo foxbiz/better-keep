@@ -398,8 +398,8 @@ void main() {
             tester.widget<QuillEditor>(cell).controller.document.toPlainText(),
             '\n',
           );
+          expect(root.controller.document.history.hasUndo, isTrue);
           root.controller.undo();
-          await tester.pump();
           await tester.pump();
           expect(owner.controller.document.toPlainText(), original);
           expect(tester.takeException(), isNull);
@@ -411,14 +411,14 @@ void main() {
   );
 
   testWidgets(
-    'table scrollbar stays in its gutter before focus and fades when idle',
+    'table scrollbar stays in its gutter and visible while the table overflows',
     (tester) async {
       tester.view.physicalSize = const Size(420, 800);
       tester.view.devicePixelRatio = 1;
       tester.view.padding = const FakeViewPadding(bottom: 96);
       tester.view.viewPadding = const FakeViewPadding(bottom: 96);
       addTearDown(tester.view.reset);
-      final table = NoteTableData(rows: 1, columns: 6);
+      final table = NoteTableData(rows: 1, columns: 12);
       await _pumpNoteEditor(
         tester,
         platform: TargetPlatform.android,
@@ -476,7 +476,7 @@ void main() {
       expectThumbBelowGrid();
       await tester.pump(const Duration(seconds: 2));
       await tester.pumpAndSettle();
-      expect(painter().fadeoutOpacityAnimation.value, 0);
+      expect(painter().fadeoutOpacityAnimation.value, 1);
       final cell = find
           .descendant(
             of: find.byType(NoteTableView),
@@ -506,7 +506,7 @@ void main() {
       final data = NoteTableData(
         rows: 8,
         columns: 4,
-        columnWidths: {for (var c = 0; c < 4; c++) c: 160},
+        columnWidths: {for (var c = 0; c < 4; c++) c: 260},
       );
       await _pumpNoteEditor(
         tester,

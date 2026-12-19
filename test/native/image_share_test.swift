@@ -3,17 +3,18 @@ import Foundation
 final class ImageShareTests {
   var root: URL!
   var store: ImageShareStore!
+  let one = ImageShareOwner(library: "one", account: "a")
 
   func setUpWithError() throws {
     root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     store = try ImageShareStore(root: root)
+    try store.setOwner(one)
   }
   func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
   @discardableResult
   func batch(_ names: [String]? = ["0.jpg"], id: String = UUID().uuidString) throws -> String {
-    let directory = try store.directory(id)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let directory = try store.create(id)
     if let names { try ImageShareStore.write(JSONEncoder().encode(names), to: directory.appendingPathComponent("ready.json")) }
     return id
   }
@@ -89,6 +90,125 @@ final class ImageShareTests {
     }
   }
 
+  func ids() throws -> [String] { try store.pending().map { $0["id"] as! String } }
+
+  func ownerFile(_ id: String) throws -> URL {
+    try store.directory(id).appendingPathComponent("owner.json")
+  }
+
+  func signOut(to library: String, _ account: String?) throws {
+    try store.seal()
+    try store.setOwner(ImageShareOwner(library: library, account: account))
+  }
+
+  func testBatchReturnsOnlyToItsAccount() throws {
+    let id = try batch()
+    let before = try Data(contentsOf: ownerFile(id))
+    for (library, account) in [("two", nil), ("two", "b"), ("three", "b")] as [(String, String?)] {
+      try signOut(to: library, account)
+      expectTrue(try ids().isEmpty)
+      expectTrue(try store.unowned().isEmpty)
+      try store.adopt([id])
+    }
+    expectEqual(try Data(contentsOf: ownerFile(id)), before)
+    try signOut(to: "four", "a")
+    expectEqual(try ids(), [id])
+  }
+
+  func testOwnerIsFixedBeforeCopying() throws {
+    let id = UUID().uuidString
+    let directory = try store.create(id)
+    try signOut(to: "two", "b")
+    try ImageShareStore.write(JSONEncoder().encode(["0.jpg"]), to: directory.appendingPathComponent("ready.json"))
+    expectTrue(try ids().isEmpty)
+    expectTrue(try store.unowned().isEmpty)
+    try signOut(to: "three", "a")
+    expectEqual(try ids(), [id])
+  }
+
+  func testSignedOutBatchFollowsItsLibrary() throws {
+    try signOut(to: "two", nil)
+    let followed = try batch()
+    expectEqual(try ids(), [followed])
+    try store.setOwner(ImageShareOwner(library: "two", account: "b"))
+    expectEqual(try ids(), [followed])
+    try signOut(to: "three", nil)
+    expectTrue(try ids().isEmpty)
+    let abandoned = try batch()
+    try signOut(to: "four", "b")
+    expectEqual(try ids(), [followed])
+    expectEqual(try store.unowned(), [abandoned])
+  }
+
+  func testSealClaimsBatchesForTheAccountThatIsLeaving() throws {
+    try signOut(to: "two", "b")
+    let id = try batch()
+    // The extension read the marker just before this library got its account.
+    try ImageShareStore.write(
+      JSONEncoder().encode(ImageShareOwner(library: "two", account: nil)), to: ownerFile(id))
+    try signOut(to: "three", "c")
+    expectTrue(try store.unowned().isEmpty)
+    try signOut(to: "four", "b")
+    expectEqual(try ids(), [id])
+  }
+
+  func testBatchesWithoutAProvableOwnerNeedTheUsersDecision() throws {
+    let old = try batch()
+    try FileManager.default.removeItem(at: ownerFile(old))
+    let damaged = try batch()
+    try ImageShareStore.write(Data("{".utf8), to: ownerFile(damaged))
+    try store.seal()
+    // Shared after sign-out began, with the app stopped before it finished.
+    let unnamed = try batch()
+    expectTrue(try ids().isEmpty)
+    expectTrue(try store.unowned().isEmpty)
+    try batch(nil)
+    let unreadable = try batch()
+    try? FileManager.default.removeItem(at: ownerFile(unreadable))
+    try FileManager.default.createDirectory(at: ownerFile(unreadable), withIntermediateDirectories: false)
+
+    try store.setOwner(ImageShareOwner(library: "two", account: "b"))
+    expectTrue(try ids().isEmpty)
+    expectEqual(Set(try store.unowned()), [old, damaged, unnamed])
+    try store.adopt([old, unnamed, unreadable, "../outside"])
+    expectEqual(Set(try ids()), [old, unnamed])
+    expectEqual(try store.unowned(), [damaged])
+    try signOut(to: "three", "c")
+    expectEqual(try store.unowned(), [damaged])
+  }
+
+  func testHeldBatchesOutliveRetention() throws {
+    let held = try batch()
+    let locked = try batch()
+    let lockedReady = try store.directory(locked).appendingPathComponent("ready.json")
+    try FileManager.default.removeItem(at: lockedReady)
+    try FileManager.default.createDirectory(at: lockedReady, withIntermediateDirectories: false)
+    let unowned = try batch()
+    try FileManager.default.removeItem(at: ownerFile(unowned))
+    let later = Date().addingTimeInterval(ImageShareStore.retention * 10)
+    for _ in 0..<2 {
+      try signOut(to: "two", "b")
+      expectTrue(try store.pending(now: later).isEmpty)
+      // The extension cleans up too, also while no library is named.
+      try store.seal()
+      expectTrue(try store.pending(now: later).isEmpty)
+    }
+    for id in [held, locked, unowned] {
+      expectTrue(FileManager.default.fileExists(atPath: try store.directory(id).path))
+    }
+    try signOut(to: "three", "a")
+    expectEqual(try store.pending(now: later).map { $0["id"] as! String }, [held])
+  }
+
+  func testSealFailureStopsSignOut() throws {
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path) }
+    expectThrows(try store.seal())
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+    try store.seal()
+    try store.seal()
+  }
+
   func testShareOrderUsesCreationDate() throws {
     let first = try batch(id: "FFFFFFFF-FFFF-4FFF-AFFF-FFFFFFFFFFFF")
     let second = try batch(id: "00000000-0000-4000-A000-000000000000")
@@ -155,6 +275,13 @@ final class ImageShareTests {
       ("partial cleanup", tests.testPartialCleanupPreservesRecentAndReadyBatches),
       ("unreadable metadata remains retryable", tests.testUnreadableMetadataRemainsRetryable),
       ("unreadable batch does not block ready shares", tests.testUnreadableBatchDoesNotBlockReadyShares),
+      ("batch returns only to its account", tests.testBatchReturnsOnlyToItsAccount),
+      ("owner is fixed before copying", tests.testOwnerIsFixedBeforeCopying),
+      ("signed-out batch follows its library", tests.testSignedOutBatchFollowsItsLibrary),
+      ("seal claims batches for the leaving account", tests.testSealClaimsBatchesForTheAccountThatIsLeaving),
+      ("unowned batches need a decision", tests.testBatchesWithoutAProvableOwnerNeedTheUsersDecision),
+      ("held batches outlive retention", tests.testHeldBatchesOutliveRetention),
+      ("seal failure stops sign-out", tests.testSealFailureStopsSignOut),
       ("share order", tests.testShareOrderUsesCreationDate),
       ("bounded copy", tests.testCopyRejectsOversizedSourceAndPreservesOriginal),
       ("provider timeout", tests.testTimeoutCancelsProviderAndIgnoresLateCallback),

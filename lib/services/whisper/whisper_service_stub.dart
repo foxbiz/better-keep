@@ -34,8 +34,11 @@ class WhisperService {
   Future<bool> initialize([WhisperModelSize? modelSize]) async => false;
 
   /// Transcribe an audio file
-  Future<String?> transcribe(String audioPath, {String? language}) async =>
-      null;
+  Future<String?> transcribe(
+    String audioPath, {
+    String? language,
+    bool Function()? isCancelled,
+  }) async => null;
 
   /// Delete a downloaded model
   Future<void> deleteModel([WhisperModelSize? modelSize]) async {}

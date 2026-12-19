@@ -27,6 +27,9 @@ import '../../services/sync_presentation.dart';
 import '../../services/cloud_session_recovery.dart';
 import '../user_page.dart';
 
+Text _syncTitle(String title, {TextStyle? style}) =>
+    Text(title, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);
+
 class StorageSyncPage extends StatefulWidget {
   const StorageSyncPage({super.key, this.service, this.firebasePreference});
   final FirebaseSyncPreference? firebasePreference;
@@ -109,7 +112,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(context.l10n.externalSyncCloud),
+          title: _syncTitle(context.l10n.externalSyncCloud),
           content: Text(context.l10n.externalSyncDownloadOnly),
           actions: [
             TextButton(
@@ -159,14 +162,14 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
     LibrarySyncSession session,
     String provider,
   ) async {
-    final sharedSetup =
+    var sharedSetup =
         _providerFailure(session, provider) ==
         SyncProviderFailureKind.sharedSetupRequired;
     if (session.connections.connections[provider]?.credentialVersion == 1) {
       final proceed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(context.l10n.storageSecurityUpgrade),
+          title: _syncTitle(context.l10n.storageSecurityUpgrade),
           content: Text(context.l10n.storageSecurityUpgradeInstructions),
           actions: [
             TextButton(
@@ -210,6 +213,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
       unawaited(_run(session, () => controller.prepareOAuth(provider)));
     }
     var completed = false;
+    var useDefaultBrowser = false;
     SyncProviderFailureKind? authorizationError;
     final connected = await showDialog<bool>(
       context: context,
@@ -218,7 +222,10 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
         Future<void> authorize() async {
           authorizationError = null;
           await _run(session, () async {
-            await controller.authorizeOAuth(provider);
+            if (!await controller.authorizeOAuth(provider)) {
+              useDefaultBrowser = true;
+              return;
+            }
             if (!mounted ||
                 !dialogContext.mounted ||
                 !identical(_service.session, session)) {
@@ -237,7 +244,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
               mounted &&
               dialogContext.mounted &&
               identical(_service.session, session)) {
-            authorizationError = controller.errors[provider];
+            authorizationError = controller.authorizationError(provider);
             if (authorizationError != null) {
               // Replace the consumed flow before the next Connect gesture.
               await _run(session, () => controller.prepareOAuth(provider));
@@ -251,11 +258,18 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
             final action = controller.actions[provider];
             final pending = controller.canCancelOAuth(provider);
             final busy = completed || controller.isBusy(provider);
-            final error = controller.errors[provider] ?? authorizationError;
+            final error =
+                controller.authorizationError(provider) ?? authorizationError;
+            if (error == SyncProviderFailureKind.sharedSetupRequired) {
+              sharedSetup = true;
+            }
+            final continueInBrowser =
+                !kIsWeb && action == StorageConnectionAction.awaitingConsent;
             return PopScope(
               canPop: !pending && !busy,
               child: _StorageConnectDialog(
                 provider: provider,
+                flexibleActions: true,
                 infoEnabled: !busy,
                 help: sharedSetup
                     ? context.l10n.externalSyncSharedSetupHelp
@@ -317,6 +331,14 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                           child: Text(context.l10n.cancel),
                         ),
                         FilledButton(
+                          style: continueInBrowser
+                              ? FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 10,
+                                  ),
+                                )
+                              : null,
                           onPressed:
                               busy ||
                                   action ==
@@ -328,7 +350,10 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                                     await authorize();
                                   } else {
                                     await _run(session, () async {
-                                      await controller.prepareOAuth(provider);
+                                      await controller.prepareOAuth(
+                                        provider,
+                                        useDefaultBrowser: useDefaultBrowser,
+                                      );
                                       if (!kIsWeb &&
                                           mounted &&
                                           dialogContext.mounted &&
@@ -341,14 +366,13 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                                     });
                                   }
                                 },
-                          child: Text(
-                            context.l10n.externalSyncAction(
-                              !kIsWeb &&
-                                      action ==
-                                          StorageConnectionAction
-                                              .awaitingConsent
-                                  ? 'continue'
-                                  : 'connect',
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              context.l10n.externalSyncAction(
+                                continueInBrowser ? 'continue' : 'connect',
+                              ),
+                              maxLines: 1,
                             ),
                           ),
                         ),
@@ -392,13 +416,33 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
   }
 
   Future<void> _disconnect(LibrarySyncSession session, String provider) async {
+    final option = _providers[provider]!;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(
-          context.l10n.externalSyncDisconnectTitle(_providers[provider]!.name),
+        scrollable: true,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        title: _syncTitle(context.l10n.externalSyncAction('disconnect')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(option.icon),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    option.name,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(context.l10n.externalSyncDisconnectMessage),
+          ],
         ),
-        content: Text(context.l10n.externalSyncDisconnectMessage),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -537,7 +581,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
             final formats = MaterialLocalizations.of(context);
             final time = last?.toLocal();
             return AlertDialog(
-              title: Text(_providers[provider]!.name),
+              title: _syncTitle(_providers[provider]!.name),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -665,7 +709,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(context.l10n.externalSyncTitle)),
+    appBar: AppBar(title: _syncTitle(context.l10n.externalSyncTitle)),
     body: DuoSafeArea(
       child: AnimatedBuilder(
         animation: Listenable.merge([
@@ -841,7 +885,10 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title, style: Theme.of(context).textTheme.titleMedium),
+                    _syncTitle(
+                      title,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
                     const SizedBox(height: 4),
                     Text(
                       subtitle,
@@ -918,7 +965,7 @@ class _StorageSyncPageState extends State<StorageSyncPage> {
     final upgrade = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(context.l10n.automaticExternalSync),
+        title: _syncTitle(context.l10n.automaticExternalSync),
         content: Text(context.l10n.manualSyncDescription),
         actions: [
           TextButton(
@@ -1096,8 +1143,10 @@ class _StorageConnectDialog extends StatelessWidget {
     required this.content,
     required this.actions,
     this.infoEnabled = true,
+    this.flexibleActions = false,
   });
   final bool infoEnabled;
+  final bool flexibleActions;
   final String provider, help;
   final Widget content;
   final List<Widget> actions;
@@ -1105,18 +1154,29 @@ class _StorageConnectDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final option = syncProviderOptions[provider]!;
+    final buttons = [
+      for (final action in actions)
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: action,
+        ),
+    ];
     return AlertDialog(
       scrollable: true,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       titlePadding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
       contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
       actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      actionsAlignment: MainAxisAlignment.spaceBetween,
+      actionsOverflowDirection: VerticalDirection.up,
+      actionsOverflowAlignment: OverflowBarAlignment.center,
+      actionsOverflowButtonSpacing: 4,
       title: Row(
         children: [
           Icon(option.icon, size: 24),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
+            child: _syncTitle(
               option.name,
               style: Theme.of(context).textTheme.titleLarge,
             ),
@@ -1131,7 +1191,9 @@ class _StorageConnectDialog extends StatelessWidget {
                     context: context,
                     builder: (context) => AlertDialog(
                       scrollable: true,
-                      title: Text(context.l10n.externalSyncConnectionInfo),
+                      title: _syncTitle(
+                        context.l10n.externalSyncConnectionInfo,
+                      ),
                       content: Text(help),
                       actions: [
                         TextButton(
@@ -1145,20 +1207,13 @@ class _StorageConnectDialog extends StatelessWidget {
         ],
       ),
       content: SizedBox(width: 360, child: content),
-      actions: actions.isEmpty
-          ? []
+      actions: flexibleActions || buttons.isEmpty
+          ? buttons
           : [
               Row(
+                spacing: 12,
                 children: [
-                  for (var i = 0; i < actions.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 12),
-                    Expanded(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 48),
-                        child: actions[i],
-                      ),
-                    ),
-                  ],
+                  for (final button in buttons) Expanded(child: button),
                 ],
               ),
             ],

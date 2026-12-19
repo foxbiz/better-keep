@@ -5,18 +5,22 @@ import 'package:better_keep/l10n/app_localization_config.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/services/intent_handler_service.dart';
 import 'package:better_keep/services/shared_image_note_service.dart';
+import 'package:better_keep/state.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _SharingIntent sharing;
   late IntentHandlerService handler;
 
-  setUp(() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await AppState.init(prefs: await SharedPreferences.getInstance());
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     sharing = _SharingIntent();
     handler = IntentHandlerService(sharingIntent: sharing);
@@ -69,6 +73,78 @@ void main() {
       expect(find.byType(CircularProgressIndicator), findsNothing);
       expect(find.text('Home'), findsOneWidget);
       expect(navigator.currentState!.canPop(), isFalse);
+    },
+  );
+
+  testWidgets(
+    'every rejected Android share is reported and later shares work',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = null;
+      final stream = StreamController<List<SharedMediaFile>>.broadcast();
+      final images = _RecordingImages();
+      sharing = _SharingIntent(stream: stream.stream);
+      handler = IntentHandlerService(
+        sharingIntent: sharing,
+        imageNotes: images,
+        openImageNote: (_) {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          scaffoldMessengerKey: AppState.scaffoldMessengerKey,
+          localizationsDelegates: betterKeepLocalizationDelegates,
+          supportedLocales: betterKeepSupportedLocales,
+          home: const Scaffold(body: Text('Home')),
+        ),
+      );
+      handler.init();
+      const generic = 'This file could not be opened. Please try again.';
+      const expected = [
+        ('timeout', null, generic),
+        ('providers_stalled', null, generic),
+        (
+          'too_large',
+          null,
+          'These files are too large to share. Share up to 100 files at a '
+              'time: 50 MB each, 500 MB in total.',
+        ),
+        (
+          'queue_full',
+          3,
+          '3 shares were not added because earlier shares are still being '
+              'processed. Please share them again later.',
+        ),
+        (
+          'queue_full',
+          null,
+          '1 share was not added because earlier shares are still being '
+              'processed. Please share it again later.',
+        ),
+      ];
+      for (final (reason, details, _) in expected) {
+        stream.addError(
+          PlatformException(
+            code: 'share_unavailable',
+            message: reason,
+            details: details,
+          ),
+        );
+      }
+      stream.add([
+        SharedMediaFile(path: '/later.jpg', type: SharedMediaType.image),
+      ]);
+      await tester.pump();
+      await tester.pump();
+      expect(images.paths, ['/later.jpg']);
+      for (final (reason, _, message) in expected) {
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text(message), findsOneWidget, reason: reason);
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+      await stream.close();
     },
   );
 
@@ -250,7 +326,9 @@ void main() {
         importIosImages: () async => 0,
       );
       handler.init();
-      await Future<void>.delayed(Duration.zero);
+      while (requested == null) {
+        await Future<void>.delayed(Duration.zero);
+      }
       await requested;
       expect(sharing.reads, 2, reason: 'completion microtask depth $depth');
       handler.dispose();
@@ -342,9 +420,13 @@ class _RecordingImages extends SharedImageNoteService {
   final imported = Completer<void>();
 
   @override
-  Future<Note> create(List<SharedMediaFile> images, {String? shareId}) async {
+  Future<Note> create(
+    List<SharedMediaFile> images, {
+    String? shareId,
+    bool Function()? isCancelled,
+  }) async {
     paths.addAll(images.map((image) => image.path));
-    imported.complete();
+    if (!imported.isCompleted) imported.complete();
     await block;
     return Note();
   }

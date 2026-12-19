@@ -95,6 +95,38 @@ void main() {
     expect(await File(image.path).readAsBytes(), [1, 2, 3]);
   });
 
+  test(
+    'a cancelled import stops before the next image and keeps no copy',
+    () async {
+      final first = await source('first.jpg');
+      final second = await source('second.jpg');
+      await expectLater(
+        harness.service.create([
+          first,
+          second,
+        ], isCancelled: () => harness.compressions >= 1),
+        throwsA(isA<SharedImageImportCancelled>()),
+      );
+      expect(harness.compressions, 1);
+      expect(harness.saved, isEmpty);
+      expect(harness.files, isEmpty);
+      expect(harness.cleaned, ['/documents/image-1.jpg']);
+      expect(await File(first.path).readAsBytes(), [1, 2, 3]);
+    },
+  );
+
+  test('a cancellation after the last image prevents the save', () async {
+    final image = await source('only.jpg');
+    await expectLater(
+      harness.service.create([
+        image,
+      ], isCancelled: () => harness.compressions >= 1),
+      throwsA(isA<SharedImageImportCancelled>()),
+    );
+    expect(harness.saved, isEmpty);
+    expect(harness.files, isEmpty);
+  });
+
   test('matching filenames with distinct source paths remain valid', () async {
     await Directory('${sources.path}/first').create();
     await Directory('${sources.path}/second').create();

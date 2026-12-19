@@ -29,6 +29,7 @@ import 'package:better_keep/services/attachment_repair_coordinator.dart';
 import 'package:better_keep/services/remote_note_apply_result.dart';
 import 'package:better_keep/services/remote_document_revision.dart';
 import 'package:better_keep/models/note.dart';
+import 'package:better_keep/models/note_table.dart';
 import 'package:better_keep/models/label.dart';
 import 'package:better_keep/models/label_sync_track.dart';
 import 'package:better_keep/models/note_sync_track.dart';
@@ -228,6 +229,139 @@ void main() {
       },
     ),
   );
+
+  for (final scenario in [
+    'paragraphs',
+    'same cell',
+    'different cells',
+    'new row',
+    'local trash',
+    'remote trash',
+  ]) {
+    test('Firebase concurrent merge round trip: $scenario', () async {
+      const path = 'users/account-a/notes/remote-note';
+      String text(String first, String last) => jsonEncode([
+        {'insert': '$first\nMiddle\n$last\n'},
+      ]);
+      String table(Map<String, String> cells, {int rows = 3}) => jsonEncode([
+        {
+          'insert': {
+            NoteTableData.type: {
+              'id': 'merge-table',
+              'rows': rows,
+              'columns': 2,
+              'cells': {
+                for (final cell in cells.entries)
+                  cell.key: [
+                    {'insert': '${cell.value}\n'},
+                  ],
+              },
+            },
+          },
+        },
+        {'insert': '\n'},
+      ]);
+      final isTable = [
+        'same cell',
+        'different cells',
+        'new row',
+      ].contains(scenario);
+      final base = isTable ? table({}) : text('Intro', 'End');
+      await SyncMutationJournal.install(db);
+      final shared = SyncVersion(
+        kind: SyncEntityKind.note,
+        entityId: 'remote-note',
+        revisionId: 'shared',
+        modifiedAtMicros: 10,
+        deleted: false,
+      );
+      backend.firestore.documents[path] = FirebaseSyncVersion.bind({
+        ...payload(),
+        'content': base,
+      }, shared);
+      expect(
+        await NoteSyncService().retryFailedRemoteNote('remote-note'),
+        isTrue,
+      );
+      final local = (await Note.findBySyncId('remote-note'))!;
+      local.content = isTable
+          ? table({'0:0': 'Local'}, rows: scenario == 'new row' ? 4 : 3)
+          : scenario == 'local trash'
+          ? base
+          : text('Local', 'End');
+      if (scenario == 'local trash') {
+        local
+          ..trashed = true
+          ..readOnly = true
+          ..pinned = false
+          ..archived = false;
+      }
+      await local.save();
+      final remoteBody = isTable
+          ? table({scenario == 'same cell' ? '0:0' : '2:1': 'Remote'})
+          : scenario == 'remote trash'
+          ? base
+          : text('Intro', 'Remote');
+      final incoming = SyncVersion(
+        kind: SyncEntityKind.note,
+        entityId: 'remote-note',
+        revisionId: 'concurrent',
+        modifiedAtMicros: 20,
+        deleted: false,
+      );
+      backend.firestore.documents[path] = FirebaseSyncVersion.bind({
+        ...payload(),
+        'content': remoteBody,
+        'trashed': scenario == 'remote trash' ? 1 : 0,
+        'read_only': scenario == 'remote trash' ? 1 : 0,
+      }, incoming);
+      expect(
+        await NoteSyncService().retryFailedRemoteNote('remote-note'),
+        isTrue,
+      );
+      final merged = (await Note.findBySyncId('remote-note'))!;
+      expect(merged.trashed, isFalse);
+      expect(merged.readOnly, isFalse);
+      if (scenario != 'local trash') expect(merged.content, contains('Local'));
+      if (scenario != 'remote trash') {
+        expect(merged.content, contains('Remote'));
+      }
+      if (isTable) {
+        final ops = jsonDecode(merged.content!) as List;
+        expect(
+          ops.where((op) => op['insert'] is Map),
+          hasLength(scenario == 'new row' ? 2 : 1),
+        );
+      }
+      expect(
+        await NoteSyncService().retryFailedRemoteNote('remote-note'),
+        isTrue,
+      );
+      expect((await Note.findBySyncId('remote-note'))!.content, merged.content);
+      allowPaid();
+      await NoteSyncService().sync(true);
+      final published = FirebaseSyncVersion.read(
+        SyncEntityKind.note,
+        'remote-note',
+        backend.firestore.documents[path]!,
+      );
+      expect(published.revisionId, isNot('concurrent'));
+      await NoteSyncService().sync(true);
+      expect(
+        FirebaseSyncVersion.read(
+          SyncEntityKind.note,
+          'remote-note',
+          backend.firestore.documents[path]!,
+        ).revisionId,
+        published.revisionId,
+      );
+      expect(
+        (await NoteSyncTrack.getByLocalId(local.id!))!.status,
+        SyncStatus.synced,
+      );
+      expect(await db.query('note'), hasLength(1));
+    });
+  }
 
   for (final phase in ['preparation', 'commit']) {
     test(
@@ -2063,6 +2197,13 @@ void main() {
     tester,
   ) async {
     late String old;
+    final repaired = Completer<void>();
+    final subscription = AttachmentRepairCoordinator.instance.repairs.listen((
+      event,
+    ) {
+      if (event.noteId == 101 && !repaired.isCompleted) repaired.complete();
+    });
+    addTearDown(subscription.cancel);
     await tester.runAsync(() async {
       old = '${dir.path}/missing.png';
       await saved(items: [imageAttachment(old)]);
@@ -2080,14 +2221,18 @@ void main() {
           ),
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 200));
     });
-    for (var i = 0; i < 20 && attachments.calls == 0; i++) {
-      await tester.pump();
+    for (var frame = 0; frame < 500 && !repaired.isCompleted; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
       );
     }
+    expect(
+      repaired.isCompleted,
+      isTrue,
+      reason: 'Repair must commit before reading its replacement',
+    );
     await tester.pump();
     expect(find.text('REPAIR FAILED'), findsNothing);
     await tester.runAsync(() async {
@@ -2102,6 +2247,7 @@ void main() {
     });
     await tester.pumpWidget(const SizedBox());
   });
+
   test(
     'later attachment failure retains original references and tracking',
     () async {

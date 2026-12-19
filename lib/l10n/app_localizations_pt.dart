@@ -154,6 +154,34 @@ class AppLocalizationsPt extends AppLocalizations {
       'Não foi possível ler este arquivo. Tente outro arquivo.';
 
   @override
+  String get sharedFilesTooLarge =>
+      'Os arquivos compartilhados são muito grandes. Compartilhe até 100 arquivos por vez: 50 MB cada, 500 MB no total.';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count compartilhamentos não foram adicionados porque os anteriores ainda estão sendo processados. Compartilhe novamente mais tarde.',
+      one: '1 compartilhamento não foi adicionado porque os anteriores ainda estão sendo processados. Compartilhe novamente mais tarde.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count compartilhamentos anteriores não foram adicionados porque o Better Keep não consegue identificar a conta a que pertencem. Eles podem ser de outra pessoa que usa este dispositivo. Adicionar às suas notas?',
+      one: '1 compartilhamento anterior não foi adicionado porque o Better Keep não consegue identificar a conta a que pertence. Ele pode ser de outra pessoa que usa este dispositivo. Adicionar às suas notas?',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile =>
       'Não foi possível abrir este arquivo. Tente novamente.';
 
@@ -961,6 +989,10 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get errorSavingNote => 'Erro ao salvar nota';
+
+  @override
+  String get noteEditsSavedAsCopy =>
+      'Esta nota foi alterada em outro dispositivo, então suas edições foram salvas como uma nova nota.';
 
   @override
   String get notes => 'Notas';

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:better_keep/models/file_sync_track.dart';
@@ -11,6 +12,8 @@ import 'package:better_keep/services/storage_object_locator.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'support/sealed_attachment.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -164,6 +167,43 @@ void main() {
       await expectLater(reader.read(source), throwsA(isA<Exception>()));
     },
   );
+
+  for (final MapEntry(key: name, value: prefix)
+      in fileLikeNoncePrefixes.entries) {
+    test('a nonce resembling $name is decrypted', () async {
+      storage.bytes = await sealAttachment(
+        [1, 2, 3],
+        key: key,
+        noncePrefix: prefix,
+      );
+      expect(await reader.read(source), [1, 2, 3]);
+    });
+  }
+
+  for (final name in ['JSON array', 'JSON object', 'MP3']) {
+    test('failed authentication with a $name nonce stays an error', () async {
+      storage.bytes = await sealAttachment(
+        [1, 2, 3],
+        key: List.filled(32, 8),
+        noncePrefix: fileLikeNoncePrefixes[name]!,
+      );
+      await expectLater(reader.read(source), throwsA(isA<Exception>()));
+    });
+  }
+
+  test('legacy JSON and MP3 plaintext remain readable', () async {
+    Uint8List frame() => Uint8List(417)..setAll(0, [0xFF, 0xFB, 0x90, 0x00]);
+    for (final legacy in [
+      utf8.encode(
+        '[{"points":[1,2,3],"label":"d\u00e9j\u00e0 vu, na\u00efve"}]',
+      ),
+      utf8.encode('\uFEFF{"strokes":[],"label":"a long enough payload here"}'),
+      Uint8List.fromList([...frame(), ...frame()]),
+    ]) {
+      storage.bytes = legacy;
+      expect(await reader.read(source), legacy);
+    }
+  });
 
   test('session replacement rejects a download already in flight', () async {
     final pending = Completer<Uint8List?>();

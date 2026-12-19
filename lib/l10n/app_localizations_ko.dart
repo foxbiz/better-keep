@@ -144,6 +144,31 @@ class AppLocalizationsKo extends AppLocalizations {
   String get couldNotReadFile => '파일을 읽을 수 없습니다. 다른 파일을 시도해 주세요.';
 
   @override
+  String get sharedFilesTooLarge =>
+      '공유한 파일이 너무 큽니다. 한 번에 최대 100개, 파일당 50MB, 총 500MB까지 공유할 수 있습니다.';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '이전 공유를 처리하는 중이라 공유 $count건을 추가하지 못했습니다. 나중에 다시 공유해 주세요.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '이전 공유 $count건은 어느 계정의 것인지 확인할 수 없어 추가되지 않았습니다. 이 기기를 사용하는 다른 사람의 공유일 수 있습니다. 내 메모에 추가할까요?',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile => '파일을 열 수 없습니다. 다시 시도해 주세요.';
 
   @override
@@ -922,6 +947,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get errorSavingNote => '노트 저장 오류';
+
+  @override
+  String get noteEditsSavedAsCopy => '이 노트가 다른 기기에서 변경되어 편집한 내용을 새 노트로 저장했습니다.';
 
   @override
   String get notes => '노트';

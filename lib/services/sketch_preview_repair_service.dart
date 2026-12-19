@@ -11,6 +11,7 @@ import 'package:better_keep/services/firebase_scoped_preferences.dart';
 import 'package:better_keep/services/sketch_preview_generator.dart';
 import 'package:better_keep/services/sketch_strokes_file_service.dart';
 import 'package:better_keep/state.dart';
+import 'package:better_keep/utils/file_utils.dart';
 import 'package:better_keep/utils/logger.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -131,6 +132,25 @@ class SketchPreviewRepairService {
 
   @visibleForTesting
   static Future<bool> Function(SketchData sketch)? previewGeneratorOverride;
+
+  @visibleForTesting
+  static Future<String> Function(String path)? pathResolverOverride;
+
+  static Future<String> resolveLocalPath(String path) =>
+      (pathResolverOverride ?? FileUtils.fixPath)(path);
+
+  static Future<bool> localFileExists(String path) async {
+    final fs = await fileSystem();
+    return fs.exists(await resolveLocalPath(path));
+  }
+
+  static Future<bool> hasLocalPreviewFile(SketchData sketch) async {
+    final previewPath = sketch.previewImage;
+    return previewPath != null &&
+        previewPath.isNotEmpty &&
+        !previewPath.startsWith('http') &&
+        await localFileExists(previewPath);
+  }
 
   @visibleForTesting
   static int get currentVersion => _currentVersion;
@@ -320,8 +340,7 @@ class SketchPreviewRepairService {
     final completed = <String>{};
     final failed = <String>{};
     final discardedPreviewPaths = <String>{};
-    final fs = await fileSystem();
-    final exists = pathExists ?? fs.exists;
+    final exists = pathExists ?? localFileExists;
     final generate =
         generatePreview ??
         previewGeneratorOverride ??
@@ -850,8 +869,7 @@ class SketchPreviewRepairService {
       }
     }
 
-    final fs = await fileSystem();
-    final exists = pathExists ?? fs.exists;
+    final exists = pathExists ?? localFileExists;
     for (final sketch in note.sketches) {
       // A protected, corrupt, missing, or quarantined source must not be
       // recorded as repaired merely because its in-memory stroke list is empty.
@@ -989,6 +1007,7 @@ class SketchPreviewRepairService {
   @visibleForTesting
   static void resetTestOverrides() {
     previewGeneratorOverride = null;
+    pathResolverOverride = null;
   }
 
   static Future<void> _cachePreviews(List<String> paths) async {
@@ -1009,7 +1028,8 @@ class SketchPreviewRepairService {
     final fs = await fileSystem();
     for (final previewPath in paths) {
       UniversalImageCache.instance.invalidate(previewPath);
-      if (await fs.exists(previewPath)) await fs.delete(previewPath);
+      final localPath = await resolveLocalPath(previewPath);
+      if (await fs.exists(localPath)) await fs.delete(localPath);
     }
   }
 }

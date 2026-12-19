@@ -251,6 +251,8 @@ class _StorageClearDialogState extends State<StorageClearDialog> {
           verifying && _stage == null
               ? l10n.externalSyncClearVerifyTitle
               : l10n.externalSyncClear,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.titleLarge,
         ),
         content: SizedBox(

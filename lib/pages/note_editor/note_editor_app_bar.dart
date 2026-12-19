@@ -299,11 +299,11 @@ class NoteEditorOverflowMenu extends StatelessWidget {
     super.key,
     required this.note,
     required this.onArchivedChanged,
-    required this.onReadOnlyChanged,
-    required this.onLockedChanged,
     required this.onShare,
     required this.onDuplicate,
     required this.onDelete,
+    this.onReadOnlyChanged,
+    this.onLockedChanged,
     this.lockBusy = false,
     this.onSaveAs,
     this.onCopyAs,
@@ -317,8 +317,8 @@ class NoteEditorOverflowMenu extends StatelessWidget {
 
   final Note note;
   final ValueChanged<bool> onArchivedChanged;
-  final ValueChanged<bool> onReadOnlyChanged;
-  final ValueChanged<bool> onLockedChanged;
+  final ValueChanged<bool>? onReadOnlyChanged;
+  final ValueChanged<bool>? onLockedChanged;
   final VoidCallback onShare;
   final VoidCallback onDuplicate;
   final VoidCallback onDelete;
@@ -396,40 +396,42 @@ class NoteEditorOverflowMenu extends StatelessWidget {
             title: Text(context.l10n.archive),
           ),
         ),
-        PopupMenuItem<void>(
-          height: 20,
-          child: CheckboxListTile(
-            value: note.readOnly,
-            onChanged: (checked) {
-              Navigator.of(menuContext).pop();
-              onReadOnlyChanged(checked ?? false);
-            },
-            title: Text(context.l10n.readOnly),
-          ),
-        ),
-        PopupMenuItem<void>(
-          height: 20,
-          child: CheckboxListTile(
-            value: note.locked,
-            onChanged: lockBusy
-                ? null
-                : (checked) {
-                    Navigator.of(menuContext).pop();
-                    onLockedChanged(checked ?? false);
-                  },
-            title: Row(
-              children: [
-                Expanded(child: Text(context.l10n.locked)),
-                if (lockBusy)
-                  const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-              ],
+        if (onReadOnlyChanged case final onReadOnlyChanged?)
+          PopupMenuItem<void>(
+            height: 20,
+            child: CheckboxListTile(
+              value: note.readOnly,
+              onChanged: (checked) {
+                Navigator.of(menuContext).pop();
+                onReadOnlyChanged(checked ?? false);
+              },
+              title: Text(context.l10n.readOnly),
             ),
           ),
-        ),
+        if (onLockedChanged case final onLockedChanged?)
+          PopupMenuItem<void>(
+            height: 20,
+            child: CheckboxListTile(
+              value: note.locked,
+              onChanged: lockBusy
+                  ? null
+                  : (checked) {
+                      Navigator.of(menuContext).pop();
+                      onLockedChanged(checked ?? false);
+                    },
+              title: Row(
+                children: [
+                  Expanded(child: Text(context.l10n.locked)),
+                  if (lockBusy)
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                ],
+              ),
+            ),
+          ),
         if (onConvertChecklist != null)
           PopupMenuItem<void>(
             key: const ValueKey('convert_entire_checklist_action'),

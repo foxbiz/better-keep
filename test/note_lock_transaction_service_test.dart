@@ -14,6 +14,8 @@ import 'package:better_keep/services/external_sync/sync_revision.dart';
 import 'package:better_keep/services/note_lock_transaction_service.dart';
 import 'package:better_keep/services/remote_local_id_resolver.dart';
 import 'package:better_keep/services/sketch_strokes_file_service.dart';
+import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
+import 'package:better_keep/services/note_sync_base.dart';
 import 'package:better_keep/state.dart';
 import 'package:better_keep/utils/encryption.dart';
 import 'package:flutter/material.dart';
@@ -49,6 +51,242 @@ void main() {
     Note.lockBeforeCommitOverride = null;
     Note.protectedAttachmentRepairSyncTriggerOverride = null;
     await database.close();
+  });
+
+  test('locking and unlocking keep the sync identity', () async {
+    Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+    await SyncMutationJournal.install(database);
+    final note = Note(title: 'Plan', content: _content('Plain secret'));
+    await note.save();
+    final syncId = note.syncId!;
+    final shared = (await SyncMutationJournal.current(
+      database,
+      SyncEntityKind.note,
+      syncId,
+    ))!;
+    await database.transaction((txn) => NoteSyncBase.received(txn, shared));
+    note.content = _content('Plain secret edited');
+    await note.save();
+    expect((await NoteSyncBase.read(database, syncId))!.hasSnapshot, isTrue);
+
+    Future<void> expectIdentity() async {
+      expect((await database.query('note')).single['sync_id'], syncId);
+      expect(note.syncId, syncId);
+      final journal = (await SyncMutationJournal.current(
+        database,
+        SyncEntityKind.note,
+        syncId,
+      ))!;
+      expect(journal.deleted, isFalse);
+      expect(await database.query(SyncMutationJournal.table), hasLength(1));
+    }
+
+    await note.lock('1234');
+    await expectIdentity();
+    final base = (await NoteSyncBase.read(database, syncId))!;
+    expect(base.hasSnapshot, isFalse);
+    expect(base.row['content'], isNull);
+
+    await note.removeLock('1234');
+    await expectIdentity();
+    expect(note.locked, isFalse);
+  });
+
+  test(
+    'an unlocked PIN session adopts attachments synced while editing',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('secret'));
+      await note.lock('1234');
+      await note.unlock('1234');
+      final remote = NoteAttachment.image(
+        NoteImage(
+          src: '/remote.jpg',
+          size: 5,
+          index: 0,
+          aspectRatio: '1:1',
+          lastModified: '2026-01-01',
+        ),
+      )..id = 'remote';
+      await database.update('note', {
+        'attachments': jsonEncode([remote.toJson()]),
+      });
+      await note.saveEditorSnapshot(
+        title: 'Plan',
+        content: _content('edited'),
+        plainText: 'edited',
+        expectedStoredContent: _content('secret'),
+      );
+      expect(note.attachments.single.id, 'remote');
+      expect(
+        (await database.query('note')).single['attachments'],
+        contains('remote'),
+      );
+    },
+  );
+
+  test(
+    'lock changes reject stale content even when the lock flag is unchanged',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('first'));
+      await note.save();
+      final stale = (await Note.findById(note.id!))!;
+      note.content = _content('second');
+      await note.save();
+      await expectLater(stale.lock('2468'), throwsA(isA<NoteLockException>()));
+      expect(
+        (await database.query('note')).single['content'],
+        _content('second'),
+      );
+
+      await note.lock('2468');
+      final changed = await encrypt(_content('third'), '2468');
+      await database.update('note', {'content': changed});
+      await expectLater(
+        note.removeLock('2468'),
+        throwsA(isA<NoteLockRemovalException>()),
+      );
+      final row = (await database.query('note')).single;
+      expect(row['locked'], 1);
+      expect(row['content'], changed);
+    },
+  );
+
+  test(
+    'pending editor text reaches storage only in the locked transaction',
+    () async {
+      Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+      final note = Note(title: 'Plan', content: _content('original'));
+      await note.save();
+      final edit = (
+        title: 'Plan',
+        content: _content('private'),
+        plainText: 'private',
+        baseContent: note.content,
+      );
+      final original = (await database.query('note')).single;
+      Note.lockBeforeCommitOverride = (_) async =>
+          throw StateError('injected lock failure');
+      await expectLater(
+        note.lock('2468', edit: edit),
+        throwsA(isA<NoteLockException>()),
+      );
+      expect((await database.query('note')).single, original);
+      expect(note.content, original['content']);
+      Note.lockBeforeCommitOverride = null;
+      await database.update('note', {'labels': 'Remote', 'archived': 1});
+      await note.lock('2468', edit: edit);
+      final locked = (await database.query('note')).single;
+      expect(locked['locked'], 1);
+      expect(locked['labels'], 'Remote');
+      expect(locked['archived'], 1);
+      expect(locked['plain_text'], isEmpty);
+      expect(await decrypt(locked['content'] as String, '2468'), edit.content);
+    },
+  );
+
+  test('a lock made or removed elsewhere is never overwritten', () async {
+    Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+    final note = Note(title: 'Plan', content: _content('Plain secret'));
+    await note.save();
+    final stale = (await Note.findById(note.id!))!;
+    await note.lock('1234');
+    final lockedRow = (await database.query('note')).single;
+
+    await expectLater(stale.lock('9999'), throwsA(isA<NoteLockException>()));
+    expect((await database.query('note')).single, lockedRow);
+
+    await note.removeLock('1234');
+    final unlockedRow = (await database.query('note')).single;
+    final lockedCopy = Note.fromJson(Map<String, dynamic>.from(lockedRow));
+    await expectLater(
+      lockedCopy.removeLock('1234'),
+      throwsA(isA<NoteLockRemovalException>()),
+    );
+    expect((await database.query('note')).single, unlockedRow);
+  });
+
+  test('a sync identity lost to an earlier lock is restored', () async {
+    await SyncMutationJournal.install(database);
+    final note = Note(title: 'Plan', content: _content('secret'));
+    await note.save();
+    final syncId = note.syncId!;
+    final other = Note(title: 'Other', content: _content('other'));
+    await other.save();
+    await database.update('note', {'sync_id': null});
+    final deleted = (await SyncMutationJournal.current(
+      database,
+      SyncEntityKind.note,
+      syncId,
+    ))!;
+    expect(deleted.deleted, isTrue);
+    await database.update(
+      'note',
+      {'sync_id': other.syncId},
+      where: 'id = ?',
+      whereArgs: [other.id],
+    );
+    await database.insert('note', {
+      'id': 99,
+      'title': 'Never synced',
+      'content': '[]',
+      'attachments': '[]',
+    });
+
+    await database.insert(SyncMutationJournal.table, {
+      'kind': 'note',
+      'entity_id': 'earlier-note',
+      'local_id': '77',
+      'revision_id': 'r1',
+      'modified_at_micros': DateTime(2020).microsecondsSinceEpoch,
+      'deleted': 1,
+    });
+    await database.insert('note', {
+      'id': 77,
+      'title': 'Reused id',
+      'content': '[]',
+      'attachments': '[]',
+      'created_at': DateTime(2021).toIso8601String(),
+    });
+
+    await database.delete(
+      'sync_track',
+      where: 'local_id = ?',
+      whereArgs: [note.id],
+    );
+    expect(await SyncMutationJournal.restoreLostNoteIdentities(database), 1);
+    final upload = (await database.query(
+      'sync_track',
+      where: 'local_id = ?',
+      whereArgs: [note.id],
+    )).single;
+    expect(upload['remote_id'], syncId);
+    expect(upload['status'], 'pending');
+    expect(upload['action'], 'upload');
+    final rows = {
+      for (final row in await database.query('note')) row['id']: row['sync_id'],
+    };
+    expect(rows[note.id], syncId);
+    expect(rows[99], isNull);
+    expect(rows[77], isNull);
+    final revived = (await SyncMutationJournal.current(
+      database,
+      SyncEntityKind.note,
+      syncId,
+    ))!;
+    expect(revived.deleted, isFalse);
+    expect(revived.compareTo(deleted), greaterThan(0));
+    expect(await SyncMutationJournal.restoreLostNoteIdentities(database), 0);
+  });
+
+  test('locking a new note gives it a sync identity', () async {
+    Note.lockFileOperationsOverride = _FakeLockFiles(files: {}).operations;
+    final note = Note(title: 'Draft', content: _content('secret'));
+    await note.lock('1234');
+    final stored = (await database.query('note')).single['sync_id'];
+    expect(stored, isA<String>());
+    expect(note.syncId, stored);
   });
 
   test(

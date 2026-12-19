@@ -57,7 +57,7 @@ void main() {
   );
 
   test(
-    'fresh v15 schema is safe; only confirmed recreation requests logout',
+    'fresh v16 schema is safe; only confirmed recreation requests logout',
     () async {
       final directory = await Directory.systemTemp.createTemp(
         'storage-loss-fixture-',
@@ -76,8 +76,9 @@ void main() {
 
       db = await initDatabase(detectDataLoss: true);
       expect(recovery.pending, false); // First install.
-      expect(await db.getVersion(), 15);
+      expect(await db.getVersion(), 16);
       expect(await db.query('replica_upload_intents'), isEmpty);
+      expect(await db.query('note_sync_base'), isEmpty);
       expect(
         (await db.rawQuery('PRAGMA table_info(replica_local_versions)'))
             .map((column) => column['name']),

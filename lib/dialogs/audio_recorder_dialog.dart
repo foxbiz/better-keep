@@ -31,7 +31,12 @@ class AudioRecordingResult {
 }
 
 class AudioRecorderDialog extends StatefulWidget {
-  const AudioRecorderDialog({super.key});
+  const AudioRecorderDialog({
+    super.key,
+    @visibleForTesting this.whisperService,
+  });
+
+  final WhisperService? whisperService;
 
   @override
   State<AudioRecorderDialog> createState() => _AudioRecorderDialogState();
@@ -50,9 +55,14 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
   bool _speechError = false;
 
   // Whisper transcription (for native platforms)
-  final WhisperService _whisperService = WhisperService.instance;
+  late final WhisperService _whisperService =
+      widget.whisperService ?? WhisperService.instance;
   bool _whisperAvailable = false;
   bool _whisperModelReady = false;
+  Future<bool>? _whisperCheck;
+  bool _recordingForWhisper = false;
+  bool _transcriptionFailed = false;
+  static const _modelCheckTimeout = Duration(seconds: 30);
   bool _isTranscribing = false;
   bool _isDownloadingModel = false; // Separate flag for model download
   double _downloadProgress = 0.0; // Download progress 0.0 to 1.0
@@ -169,7 +179,10 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
     // Check if Whisper is available on this platform
     _whisperAvailable = _whisperService.isAvailable;
     if (_whisperAvailable) {
-      _whisperModelReady = await _whisperService.isModelDownloaded();
+      final check = _checkWhisperModel();
+      _whisperCheck = check;
+      _whisperModelReady = await check;
+      _whisperCheck = null;
       _useWhisper = _whisperModelReady;
     }
 
@@ -177,6 +190,15 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
     await _initSpeechToText();
 
     if (mounted) setState(() {});
+  }
+
+  Future<bool> _checkWhisperModel() async {
+    try {
+      return await _whisperService.isModelDownloaded();
+    } catch (e) {
+      debugPrint('Whisper model check failed: ${e.runtimeType}');
+      return false;
+    }
   }
 
   void _onSpeechError(SpeechRecognitionError error) {
@@ -216,7 +238,12 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
         // Use WAV format when Whisper will be used for transcription
         // WAV is required for Whisper but may have playback issues on some devices
         // On Android, we still use WAV since Whisper is the only transcription option
-        final useWavFormat = _whisperModelReady && _enableTranscription;
+        // The format cannot change mid-recording, so a model that is still
+        // being verified is treated as usable and confirmed on stop.
+        final useWavFormat =
+            _enableTranscription &&
+            (_whisperModelReady || _whisperCheck != null);
+        _recordingForWhisper = useWavFormat;
         final extension = useWavFormat ? 'wav' : 'm4a';
         final audioPath = path.join(
           audioDir,
@@ -230,6 +257,7 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
         _liveTranscription = '';
         _finalTranscription = '';
         _speechError = false;
+        _transcriptionFailed = false;
         _transcriptionController.clear();
 
         final config = AudioRecorderOptions.recordConfig(
@@ -361,13 +389,33 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
           liveResult += _liveTranscription;
         }
 
+        var useWhisper = _recordingForWhisper && _whisperModelReady;
+        final check = _whisperCheck;
+        if (_recordingForWhisper && check != null) {
+          setState(() {
+            _isTranscribing = true;
+            _isPolishing = false;
+            _transcriptionProgress = 0.0;
+          });
+          useWhisper = await check.timeout(
+            _modelCheckTimeout,
+            onTimeout: () => false,
+          );
+          if (!mounted) return;
+          if (!useWhisper) setState(() => _isTranscribing = false);
+        }
+        // The recording started for a model that turned out to be unusable.
+        if (_recordingForWhisper && !useWhisper && liveResult.trim().isEmpty) {
+          _showTranscriptionFailed();
+        }
+
         // In hybrid mode: show live preview immediately, then run Whisper
-        if (hybridMode && _enableTranscription) {
+        if (useWhisper && _speechAvailable) {
           // Show live transcription as immediate preview
           _transcriptionController.text = liveResult.trim();
           // Run Whisper for high-quality final result
           await _transcribeWithWhisper(finalPath, showPolishing: true);
-        } else if (_useWhisper && _enableTranscription && _whisperModelReady) {
+        } else if (useWhisper) {
           // Whisper-only mode (no live preview available)
           await _transcribeWithWhisper(finalPath);
         } else {
@@ -400,8 +448,14 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
     final estimatedSeconds = (_recordDuration * 0.15).clamp(3.0, 60.0);
     _startProgressTimer(estimatedSeconds);
 
+    // A native call cannot be cancelled, and it may be queued behind another
+    // one. Stop waiting so the recording can be saved without its transcript.
+    var abandoned = false;
+    final limit = Duration(minutes: 2, seconds: _recordDuration * 2);
     try {
-      final transcription = await _whisperService.transcribe(audioPath);
+      final transcription = await _whisperService
+          .transcribe(audioPath, isCancelled: () => abandoned || _isCancelled)
+          .timeout(limit);
       _progressTimer?.cancel();
       if (mounted) {
         setState(() {
@@ -417,7 +471,8 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
         });
       }
     } catch (e) {
-      debugPrint('Whisper transcription failed: $e');
+      abandoned = true;
+      debugPrint('Whisper transcription failed: ${e.runtimeType}');
       _progressTimer?.cancel();
       if (mounted) {
         setState(() {
@@ -429,15 +484,20 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
             _transcriptionController.clear();
           }
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(context.l10n.transcriptionFailed),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Theme.of(context).colorScheme.error,
-          ),
-        );
+        _showTranscriptionFailed();
       }
     }
+  }
+
+  void _showTranscriptionFailed() {
+    setState(() => _transcriptionFailed = true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(context.l10n.transcriptionFailed),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
+    );
   }
 
   /// Start a timer that simulates progress based on estimated transcription time
@@ -933,7 +993,9 @@ class _AudioRecorderDialogState extends State<AudioRecorderDialog>
                     dense: true,
                   ),
                   const SizedBox(height: 8),
-                ] else if (_enableTranscription && _transcriptionAvailable) ...[
+                ] else if (_enableTranscription &&
+                    _transcriptionAvailable &&
+                    !_transcriptionFailed) ...[
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
