@@ -25,6 +25,7 @@ import 'package:better_keep/services/camera_detection.dart';
 import 'package:better_keep/services/camera_capture.dart';
 import 'package:better_keep/services/e2ee/e2ee_service.dart';
 import 'package:better_keep/services/auth_service.dart';
+import 'package:better_keep/services/lock_draft_store.dart';
 import 'package:better_keep/services/monetization/subscription_service.dart';
 import 'package:better_keep/services/review_access.dart';
 import 'package:better_keep/ui/paywall/paywall_sheet.dart';
@@ -84,16 +85,26 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     return !AppState.selectedNotes.any((note) => !note.pinned);
   }
 
-  set _selectedNotesPinned(bool val) {
-    for (final note in AppState.selectedNotes) {
-      note.updateMetadata((note) => note.pinned = val);
-    }
-    AppState.selectedNotes = [];
-  }
+  set _selectedNotesPinned(bool val) =>
+      _changeSelectedNotes((note) => note.pinned = val);
 
-  set _selectedNotesArchived(bool val) {
+  set _selectedNotesArchived(bool val) =>
+      _changeSelectedNotes((note) => note.archived = val);
+
+  void _changeSelectedNotes(void Function(Note note) change) {
     for (final note in AppState.selectedNotes) {
-      note.updateMetadata((note) => note.archived = val);
+      unawaited(
+        note
+            .updateMetadata(change)
+            .then<void>(
+              (_) {},
+              onError: (Object error, StackTrace stackTrace) {
+                AppLogger.error('Failed to change a note', error, stackTrace);
+                if (!mounted) return;
+                snackbar(context.l10n.errorSavingNote, Colors.red);
+              },
+            ),
+      );
     }
     AppState.selectedNotes = [];
   }
@@ -148,6 +159,7 @@ class _HomeState extends State<Home> with TickerProviderStateMixin {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       ReminderNavigationService.instance.registerReadyHost(this);
+      unawaited(LockDraftStore.recover());
       await _checkRecoveryKeySetup();
       if (mounted && kIsWeb) _showWebStartupAction();
     });

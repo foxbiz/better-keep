@@ -149,6 +149,10 @@ class NoteLockJournal {
       FirebaseScopedPreferences.key('pending_note_lock_transactions_v1');
   static Future<void> _mutationQueue = Future<void>.value();
 
+  // A queue from an earlier test waits on that test's stopped clock.
+  @visibleForTesting
+  static void resetQueueForTesting() => _mutationQueue = Future<void>.value();
+
   final SharedPreferences preferences;
 
   const NoteLockJournal(this.preferences);

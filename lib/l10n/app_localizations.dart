@@ -318,6 +318,24 @@ abstract class AppLocalizations {
   /// **'This file could not be read. Please try another file.'**
   String get couldNotReadFile;
 
+  /// No description provided for @sharedFilesTooLarge.
+  ///
+  /// In en, this message translates to:
+  /// **'These files are too large to share. Share up to 100 files at a time: 50 MB each, 500 MB in total.'**
+  String get sharedFilesTooLarge;
+
+  /// Android shares rejected because too many are unfinished
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 share was not added because earlier shares are still being processed. Please share it again later.} other{{count} shares were not added because earlier shares are still being processed. Please share them again later.}}'**
+  String sharesNotAdded(int count);
+
+  /// Asks whether to import Android shares whose account is unknown
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 earlier share was not added because Better Keep can’t tell which account it belongs to. It may be from someone else who uses this device. Add it to your notes?} other{{count} earlier shares were not added because Better Keep can’t tell which account they belong to. They may be from someone else who uses this device. Add them to your notes?}}'**
+  String unownedShares(int count);
+
   /// No description provided for @couldNotOpenFile.
   ///
   /// In en, this message translates to:

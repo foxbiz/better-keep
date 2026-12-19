@@ -589,13 +589,8 @@ class _SketchPageState extends State<SketchPage>
     }
 
     if (!_isCurrentActivation(activation)) return;
-    final previewPath = sketch.previewImage;
-    final fs = await fileSystem();
     final previewMissing =
-        previewPath == null ||
-        previewPath.isEmpty ||
-        previewPath.startsWith('http') ||
-        !await fs.exists(previewPath);
+        !await SketchPreviewRepairService.hasLocalPreviewFile(sketch);
     if (!_isCurrentActivation(activation)) return;
     if (!previewMissing) return;
 

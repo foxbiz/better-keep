@@ -697,6 +697,69 @@ void main() {
     },
   );
 
+  test('removing a sketch keeps files another note still uses', () async {
+    const preview = '/docs/preview.jpg';
+    const strokes = '/docs/strokes.json';
+    const background = '/docs/background.jpg';
+    for (final file in [preview, strokes, background]) {
+      files.data[file] = Uint8List.fromList([1, 2, 3]);
+    }
+    SketchData sketchOf() => SketchData(
+      strokes: [
+        SketchStroke(points: '1,1,0.5;2,2,0.5', color: Colors.black, size: 2),
+      ],
+      previewImage: preview,
+      strokesFilePath: strokes,
+      backgroundImage: background,
+    );
+    final original = sketchOf();
+    final note = Note(
+      id: 11,
+      title: 'Original',
+      content: _content('drawing'),
+      attachments: [NoteAttachment.sketch(original)],
+    );
+    await _insertNote(database, note);
+    await _insertNote(
+      database,
+      Note(
+        id: 12,
+        title: 'Recovery copy',
+        content: _content('drawing'),
+        attachments: [NoteAttachment.sketch(sketchOf())],
+      ),
+    );
+
+    await note.removeSketch(original);
+
+    expect(files.data.keys, containsAll([preview, strokes, background]));
+    final cleanupJournal = PendingAttachmentSourceCleanupJournal(preferences);
+    expect(
+      (await cleanupJournal.load()).map((record) => record.sourcePath),
+      unorderedEquals([preview, strokes, background]),
+    );
+
+    await PendingAttachmentSourceCleanupRecoveryService.recoverPending(
+      database: database,
+      operations: files.operations,
+      journal: cleanupJournal,
+    );
+    expect(files.data.keys, containsAll([preview, strokes, background]));
+    expect(await cleanupJournal.load(), isEmpty);
+
+    await database.delete('note', where: 'id = 12');
+    await note.addSketch(sketchOf());
+    await note.removeSketch(note.sketches.single);
+    await PendingAttachmentSourceCleanupRecoveryService.recoverPending(
+      database: database,
+      operations: files.operations,
+      journal: cleanupJournal,
+    );
+    expect(files.data.keys, isNot(contains(strokes)));
+    expect(files.data.keys, isNot(contains(preview)));
+    expect(files.data.keys, isNot(contains(background)));
+  });
+
   test(
     'failed sketch deletion restores the attachment before returning',
     () async {

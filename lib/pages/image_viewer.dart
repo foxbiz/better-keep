@@ -1,6 +1,8 @@
 import 'package:better_keep/components/universal_image.dart';
 import 'package:better_keep/dialogs/delete_dialog.dart';
+import 'package:better_keep/dialogs/snackbar.dart';
 import 'package:better_keep/utils/l10n_helper.dart';
+import 'package:better_keep/utils/logger.dart';
 import 'package:better_keep/utils/utils.dart';
 import 'package:flutter/material.dart';
 import 'package:better_keep/models/note.dart';
@@ -66,6 +68,7 @@ class ImageViewer extends StatefulWidget {
 
 class _ImageViewerState extends State<ImageViewer> {
   late NoteImage _currentImage;
+  bool _deleting = false;
 
   @override
   void initState() {
@@ -147,16 +150,27 @@ class _ImageViewerState extends State<ImageViewer> {
     );
   }
 
-  void _onDelete() async {
+  Future<void> _onDelete() async {
+    if (_deleting) return;
     final confirm = await showDeleteDialog(
       context,
       title: context.l10n.deleteImage,
       message: context.l10n.deleteImageConfirmation,
     );
 
-    if (confirm == true && mounted) {
-      widget.note.removeImage(widget.image);
-      Navigator.pop(context); // Close viewer
+    if (confirm != true || !mounted || _deleting) return;
+    _deleting = true;
+    try {
+      await widget.note.removeImage(widget.image);
+      // Back may have closed the viewer meanwhile.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.pop(context);
+      }
+    } catch (error, stackTrace) {
+      AppLogger.error('Failed to delete image', error, stackTrace);
+      if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
+    } finally {
+      _deleting = false;
     }
   }
 

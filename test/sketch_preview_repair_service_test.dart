@@ -16,6 +16,7 @@ import 'package:better_keep/services/sketch_renderer.dart';
 import 'package:better_keep/services/sketch_strokes_file_service.dart';
 import 'package:better_keep/state.dart';
 import 'package:better_keep/utils/encryption.dart';
+import 'package:better_keep/utils/file_utils.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_quill/flutter_quill.dart';
@@ -603,6 +604,79 @@ void main() {
       attachments.single['data']['previewImage'],
       '/tmp/repaired-preview.jpg',
     );
+  });
+
+  group('after an iOS container move', () {
+    late Directory container;
+    late String currentPreview;
+    const storedPreview =
+        '/private/var/mobile/Containers/Data/Application/OLD-CONTAINER'
+        '/Library/Application Support/production/sketch-preview.jpg';
+
+    setUp(() async {
+      container = await Directory.systemTemp.createTemp('sketch-container-');
+      final documentDir =
+          '${container.path}/NEW-CONTAINER/Library/Application Support/production';
+      final cacheDir = '${container.path}/NEW-CONTAINER/Library/Caches';
+      currentPreview = '$documentDir/sketch-preview.jpg';
+      await File(currentPreview).create(recursive: true);
+      SketchPreviewRepairService.pathResolverOverride = (path) async =>
+          FileUtils.rebaseIosPath(
+            path,
+            documentDir: documentDir,
+            cacheDir: cacheDir,
+          );
+    });
+
+    tearDown(() async {
+      await container.delete(recursive: true);
+    });
+
+    SketchData movedSketch() => SketchData(
+      previewImage: storedPreview,
+      blurredThumbnail: 'thumbnail',
+      strokes: [
+        SketchStroke(points: '1,1,0.5;2,2,0.5;', color: Colors.black, size: 2),
+      ],
+    )..markStrokesHydrated();
+
+    test('stored preview in the old container is still found', () async {
+      expect(await File(storedPreview).exists(), isFalse);
+      expect(
+        await SketchPreviewRepairService.hasLocalPreviewFile(movedSketch()),
+        isTrue,
+      );
+      expect(
+        await SketchPreviewRepairService.hasCompleteLocalAttachmentPreviews(
+          Note(attachments: [NoteAttachment.sketch(movedSketch())]),
+        ),
+        isTrue,
+      );
+    });
+
+    test('completed sketch is not regenerated', () async {
+      final sketch = movedSketch();
+      final note = Note(attachments: [NoteAttachment.sketch(sketch)]);
+      final first = await SketchPreviewRepairService.repairNote(
+        note,
+        generatePreview: (_) async => true,
+      );
+      var generations = 0;
+      final second = await SketchPreviewRepairService.repairNote(
+        note,
+        completedSketchKeys: first.completedSketchKeys,
+        generatePreview: (_) async {
+          generations++;
+          return true;
+        },
+      );
+
+      expect(generations, 0);
+      expect(second.changed, isFalse);
+      expect(second.hasRetryableFailure, isFalse);
+      expect(sketch.previewImage, storedPreview);
+      expect(await File(currentPreview).exists(), isTrue);
+    });
   });
 
   test('completed sketch keys skip valid preview regeneration', () async {

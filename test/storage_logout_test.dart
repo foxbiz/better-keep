@@ -511,6 +511,24 @@ void main() {
       });
       final prefs = await SharedPreferences.getInstance();
       await AppState.init(prefs: prefs);
+      const shares = MethodChannel('receive_sharing_intent/messages');
+      String? accountAfterSeal;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(shares, (
+        call,
+      ) async {
+        if (call.method == 'seal' && accountAfterSeal == null) {
+          // Sign-out must wait, so nothing of the old library is gone yet.
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          accountAfterSeal = prefs.getString('user_uid') ?? 'cleared';
+        }
+        return null;
+      });
+      addTearDown(
+        () => binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          shares,
+          null,
+        ),
+      );
       if (scenario == _Scenario.avatarWrite ||
           scenario == _Scenario.avatarWriteFailure) {
         await prefs.setString(
@@ -673,6 +691,7 @@ void main() {
       }
       expect(AuthService.signOutStage.value, isNull);
       expect(recovery.signOutPending, isFalse);
+      expect(accountAfterSeal, 'account-a');
       // The old cache is unavailable, but the next session is already usable.
       await resumeAccountFileCleanup(prefs);
       expect(await media.exists(), isTrue);

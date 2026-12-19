@@ -711,6 +711,7 @@ class _NoteTableViewState extends State<NoteTableView> {
                   .createShader(bounds);
             }
             double at(double x) => (x / width).clamp(0.0, 1.0);
+            final fadedIn = at(leading + _fadeExtent);
             return LinearGradient(
               colors: [
                 Colors.black,
@@ -724,8 +725,8 @@ class _NoteTableViewState extends State<NoteTableView> {
                 0,
                 at(leading),
                 at(leading),
-                at(leading + _fadeExtent),
-                at(width - _fadeExtent),
+                fadedIn,
+                math.max(fadedIn, at(width - _fadeExtent)),
                 1,
               ],
             ).createShader(bounds);

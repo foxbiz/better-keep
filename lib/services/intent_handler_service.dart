@@ -6,8 +6,13 @@ import 'package:better_keep/models/label.dart';
 import 'package:better_keep/models/note.dart';
 import 'package:better_keep/pages/content_preview_page.dart';
 import 'package:better_keep/pages/note_editor/note_editor.dart';
+import 'package:better_keep/services/auth_service.dart';
+import 'package:better_keep/services/file_system.dart'
+    show currentAccountFileGeneration;
+import 'package:better_keep/services/firebase_scoped_preferences.dart';
 import 'package:better_keep/services/shared_image_note_service.dart';
 import 'package:better_keep/services/ios_image_share_inbox.dart';
+import 'package:better_keep/services/post_sign_in_coordinator.dart';
 import 'package:better_keep/state.dart';
 import 'package:better_keep/utils/l10n_helper.dart';
 import 'package:better_keep/utils/logger.dart';
@@ -42,18 +47,22 @@ class IntentHandlerService {
     ReceiveSharingIntent? sharingIntent,
     this.importIosImages,
     void Function(Note)? openImageNote,
+    this.signedInUid = _currentUid,
   }) : _imageNotes = imageNotes ?? SharedImageNoteService(),
        _openImageNote = openImageNote ?? _openImageEditor,
        _sharingIntent = sharingIntent ?? ReceiveSharingIntent.instance;
 
   final ReceiveSharingIntent _sharingIntent;
   final Future<int> Function()? importIosImages;
+  final String? Function() signedInUid;
+  static String? _currentUid() => AuthService.currentUser?.uid;
   final void Function(Note) _openImageNote;
   late final _iosInbox = IosImageShareInbox(
     _imageNotes,
     onImportFailed: _showImageError,
     onImported: _openImageNote,
     onBusy: _setImageImportBusy,
+    isStopped: () => _signOut != null,
   );
   final ValueNotifier<bool> importingImages = ValueNotifier(false);
   int _imageImports = 0;
@@ -75,9 +84,147 @@ class IntentHandlerService {
   Future<void> _ready = Future.value();
   Completer<void> _readyGate = Completer<void>()..complete();
   Future<void> _sharedFilesTail = Future.value();
+  // Bounds platforms whose shares exist only in memory.
+  // Android shares stay in its store until completed, which limits them itself.
+  static const _maxQueuedShares = 16;
+  static const _maxImportAttempts = 3;
+  static const _androidShares = MethodChannel(
+    'receive_sharing_intent/messages',
+  );
+  int _queuedShares = 0;
+  bool _queueFullReported = false;
 
   StreamSubscription? _intentDataStreamSubscription;
   bool _initialized = false;
+
+  // While set, the open library is being replaced and nothing may be imported.
+  Completer<void>? _signOut;
+  final _imports = <Future<void>>{};
+  final _offered = <String>{};
+
+  /// Holds new imports and waits for the current one, so that none can end in
+  /// the next account's library. Held shares stay on disk.
+  Future<void> pauseForSignOut() async {
+    _signOut ??= Completer<void>();
+    if (_supported) {
+      try {
+        // The stores must not deliver the old library's shares to the next one.
+        // Those that still arrive stay with its account on Android and have no
+        // owner on iOS.
+        await _shares.invokeMethod<void>('seal');
+      } on MissingPluginException catch (_) {
+      } on PlatformException catch (error) {
+        // Without its container iOS has no inbox to protect.
+        if (error.code != 'image_share_unavailable') rethrow;
+      }
+    }
+    await Future.wait(_imports.toList());
+  }
+
+  void resumeAfterSignOut() {
+    _signOut?.complete();
+    _signOut = null;
+    unawaited(checkPendingIntents().catchError(_reportUnhandledShare));
+  }
+
+  Future<T> _importing<T>(Future<T> Function() action) async {
+    await _waitUntilReady();
+    while (_signOut != null) {
+      await _signOut!.future;
+      await _waitUntilReady();
+    }
+    final settled = Completer<void>();
+    _imports.add(settled.future);
+    try {
+      return await action();
+    } finally {
+      _imports.remove(settled.future);
+      settled.complete();
+    }
+  }
+
+  static bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  static MethodChannel get _shares =>
+      _isAndroid ? _androidShares : IosImageShareInbox.channel;
+
+  /// Names the open library, so the native store delivers only its shares.
+  /// Null means that it cannot be identified or is being replaced.
+  Future<({String? uid})?> _nameLibrary() async {
+    if (!_supported) return null;
+    final prefs = await AppState.prefs;
+    final library = currentAccountFileGeneration(prefs);
+    if (_signOut != null || library == null) return null;
+    final scope = FirebaseScopedPreferences.scopeForPreferences(prefs);
+    final uid = prefs.getString(scope.preferenceKey('user_uid'));
+    try {
+      await _shares.invokeMethod<void>('owner', {
+        'library': '${scope.name}/$library',
+        'account': uid == null ? null : '${scope.name}/$uid',
+      });
+    } on MissingPluginException catch (_) {}
+    return (uid: uid);
+  }
+
+  // False when no library can be identified, or when another account is signed
+  // in over the open one, which then stays hidden.
+  Future<bool> _libraryIsUsable() async {
+    final library = await _nameLibrary();
+    if (library == null) return false;
+    if (library.uid == null) return true;
+    final uid = signedInUid();
+    return uid == null || library.uid == uid;
+  }
+
+  /// Nothing proves whose these shares are, so only the user may claim them.
+  Future<void> _offerUnownedShares() async {
+    final uid = (await _nameLibrary())?.uid;
+    if (uid == null || signedInUid() != uid) return;
+    final ids = await _shares.invokeListMethod<String>('unowned') ?? [];
+    final context = AppState.navigatorKey.currentContext;
+    if (context == null || !context.mounted) return;
+    final offer = ids.where(_offered.add).toList();
+    if (offer.isEmpty) return;
+    final add = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        content: Text(context.l10n.unownedShares(offer.length)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(context.l10n.notNow),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(context.l10n.add),
+          ),
+        ],
+      ),
+    );
+    // The dialog may outlive the session that was asked.
+    if (add != true) return;
+    var added = false;
+    try {
+      if ((await _nameLibrary())?.uid != uid || signedInUid() != uid) return;
+      await _shares.invokeMethod<void>('adopt', offer);
+      added = true;
+    } catch (_) {
+      _showError(currentAppLocalizations().somethingWentWrongTryAgain);
+      rethrow;
+    } finally {
+      // The user wants them, so the next check must ask again.
+      if (!added) _offered.removeAll(offer);
+    }
+    if (!_isAndroid) await checkPendingIntents();
+  }
+
+  void _onSignInChanged() {
+    if (AuthService.postSignInState.value.status != PostSignInStatus.ready) {
+      return;
+    }
+    unawaited(checkPendingIntents().catchError(_reportUnhandledShare));
+  }
 
   /// Subscribe immediately; defer imports until startup completes [ready].
   void init({Future<void>? ready}) {
@@ -107,6 +254,7 @@ class IntentHandlerService {
 
     AppLogger.log('[IntentHandler] Initializing intent handlers');
     _initialized = true;
+    AuthService.postSignInState.addListener(_onSignInChanged);
 
     // Listen for files shared while app is running
     _intentDataStreamSubscription = _sharingIntent.getMediaStream().listen(
@@ -118,6 +266,9 @@ class IntentHandlerService {
       },
       onError: (err) {
         AppLogger.error('[IntentHandler] Error receiving shared files', err);
+        if (err is PlatformException && err.code == 'share_unavailable') {
+          _reportRejectedShare(err);
+        }
       },
     );
 
@@ -140,6 +291,32 @@ class IntentHandlerService {
       await gate.future;
       if (identical(gate, _readyGate)) return;
     }
+  }
+
+  void _reportRejectedShare([PlatformException? error]) {
+    unawaited(
+      _waitUntilReady()
+          .then((_) {
+            if (_initialized) _showError(_rejectionMessage(error));
+          })
+          .catchError(_reportUnhandledShare),
+    );
+  }
+
+  // The native side reports only these reasons; anything else is unspecific.
+  String _rejectionMessage(Object? error) {
+    final l10n = currentAppLocalizations();
+    if (error is! PlatformException || error.code != 'share_unavailable') {
+      return l10n.couldNotOpenFile;
+    }
+    final rejected = error.details;
+    return switch (error.message) {
+      'too_large' => l10n.sharedFilesTooLarge,
+      'queue_full' => l10n.sharesNotAdded(
+        rejected is int && rejected > 0 ? rejected : 1,
+      ),
+      _ => l10n.couldNotOpenFile,
+    };
   }
 
   void _reportUnhandledShare(Object error, StackTrace stack) {
@@ -169,7 +346,10 @@ class IntentHandlerService {
     await _waitUntilReady();
     if (defaultTargetPlatform == TargetPlatform.iOS && !_inboxUnavailable) {
       try {
-        await (importIosImages ?? _iosInbox.importPending)();
+        await _importing(() async {
+          if (!await _libraryIsUsable()) return;
+          await (importIosImages ?? _iosInbox.importPending)();
+        });
       } catch (error, stack) {
         if (error is PlatformException &&
             error.code == 'image_share_unavailable') {
@@ -183,6 +363,7 @@ class IntentHandlerService {
       }
     }
     try {
+      if (_isAndroid) await _nameLibrary();
       // Check for shared files
       final sharedFiles = List<SharedMediaFile>.of(
         await _sharingIntent.getInitialMedia(),
@@ -197,14 +378,37 @@ class IntentHandlerService {
       }
     } catch (e) {
       AppLogger.error('[IntentHandler] Error checking initial intent', e);
-      _showError(currentAppLocalizations().couldNotOpenFile);
+      _showError(_rejectionMessage(e));
+    }
+    if (_isAndroid || !_inboxUnavailable) {
+      unawaited(_offerUnownedShares().catchError(_reportUnhandledShare));
     }
   }
 
   /// Handle one share, grouping its images into a single note.
   Future<void> handleSharedFiles(List<SharedMediaFile> files) {
     final batch = List<SharedMediaFile>.of(files);
-    final result = _sharedFilesTail.then((_) => _handleSharedFiles(batch));
+    final id = _androidShareId(batch);
+    if (id == null && _queuedShares >= _maxQueuedShares) {
+      AppLogger.log('[IntentHandler] Share queue is full');
+      if (!_queueFullReported) _reportRejectedShare();
+      _queueFullReported = true;
+      return Future.value();
+    }
+    _queuedShares++;
+    final result = _sharedFilesTail.then((_) async {
+      try {
+        await _waitUntilReady();
+        if (id == null) {
+          await _handleSharedFiles(batch, null);
+        } else {
+          await _importing(() => _importAndroidShare(id, batch));
+        }
+      } finally {
+        _queuedShares--;
+        _queueFullReported = false;
+      }
+    });
     // Initial intents and stream events share one queue. A failed batch must
     // not block later shares or allow multiple image decoders to overlap.
     _sharedFilesTail = result.then<void>(
@@ -214,12 +418,55 @@ class IntentHandlerService {
     return result;
   }
 
-  Future<void> _handleSharedFiles(List<SharedMediaFile> files) async {
-    await _waitUntilReady();
-    if (files.isEmpty) {
-      AppLogger.log('[IntentHandler] No files received');
+  // Our Android plugin passes its store's id in this otherwise iOS-only field.
+  static String? _androidShareId(List<SharedMediaFile> files) =>
+      _isAndroid && files.isNotEmpty ? files.first.message : null;
+
+  /// Android keeps a share on disk until it is completed here, and offers it
+  /// again after process death or a failed import.
+  Future<void> _importAndroidShare(
+    String id,
+    List<SharedMediaFile> files,
+  ) async {
+    if (!await _libraryIsUsable()) {
+      // Failing here would use up the share's attempts.
+      await _androidShares.invokeMethod<void>('retry', id);
       return;
     }
+    final attempt = await _androidShares.invokeMethod<int>('begin', id);
+    // Already completed, for example by the engine this one replaced.
+    if (attempt == null) return;
+    // Another account's share. It stays stored until that account returns.
+    if (attempt == 0) return;
+    var finished = attempt > _maxImportAttempts;
+    if (finished) {
+      // Earlier attempts ended without reaching an error, such as in a crash.
+      _showError(currentAppLocalizations().couldNotOpenFile);
+    } else {
+      finished =
+          await _handleSharedFiles(files, id) || attempt == _maxImportAttempts;
+    }
+    // Sign-out deletes this library and any note just saved in it, so the share
+    // must outlive it. The share id prevents a second note if sign-out fails.
+    final outcome = _signOut != null
+        ? 'interrupt'
+        : finished
+        ? 'complete'
+        : 'retry';
+    await _androidShares.invokeMethod<void>(outcome, id);
+  }
+
+  /// Returns false when nothing was saved but the same files may still import
+  /// later. Invalid content was reported and cannot succeed by retrying.
+  Future<bool> _handleSharedFiles(
+    List<SharedMediaFile> files,
+    String? shareId,
+  ) async {
+    if (files.isEmpty) {
+      AppLogger.log('[IntentHandler] No files received');
+      return true;
+    }
+    var finished = true;
 
     AppLogger.log('[IntentHandler] Processing ${files.length} shared file(s)');
 
@@ -230,15 +477,27 @@ class IntentHandlerService {
     if (images.isNotEmpty) {
       _setImageImportBusy(true);
       try {
-        final note = await _imageNotes.create(images);
-        _openImageNote(note);
+        if (!await _isImported(shareId)) {
+          final note = await _imageNotes.create(
+            images,
+            shareId: shareId,
+            isCancelled: () => _signOut != null,
+          );
+          if (_signOut == null) _openImageNote(note);
+        }
+      } on SharedImageImportCancelled {
+        AppLogger.log('[IntentHandler] Image import stopped for sign-out');
+        finished = false;
       } catch (error, stackTrace) {
+        final cause = error is SharedImageImportException ? error.cause : error;
+        final saved = await _wasSavedMeanwhile(shareId);
+        finished = saved || cause is FormatException;
         AppLogger.error(
           '[IntentHandler] Error creating shared image note',
           error,
           stackTrace,
         );
-        _showImageError(error);
+        if (!saved) _showImageError(error);
       } finally {
         _setImageImportBusy(false);
       }
@@ -252,9 +511,7 @@ class IntentHandlerService {
         final type = file.type;
         final mimeType = file.mimeType;
 
-        AppLogger.log(
-          '[IntentHandler] File: $path, Type: $type, MimeType: $mimeType',
-        );
+        AppLogger.log('[IntentHandler] Type: $type, MimeType: $mimeType');
 
         // Skip deep link URIs (betterkeep://, http://, https://) - these are handled by app_links
         if (_isDeepLinkUri(path)) {
@@ -265,7 +522,7 @@ class IntentHandlerService {
         // Handle shared text (from text selection or share menu)
         if (type == SharedMediaType.text) {
           AppLogger.log('[IntentHandler] Handling shared text');
-          await _createNoteFromSharedText(path);
+          if (!await _createNoteFromSharedText(path, shareId)) finished = false;
           continue;
         }
 
@@ -307,6 +564,22 @@ class IntentHandlerService {
         _showFileError(_SharedFileFailure.openFailed);
       }
     }
+    return finished;
+  }
+
+  // The share id is the note's sync identity, which is unique in the database.
+  // A note that has it was saved before its share could be completed.
+  Future<bool> _isImported(String? shareId) async =>
+      shareId != null && await Note.findBySyncId(shareId) != null;
+
+  // An engine being replaced can store the same share first. The unique index
+  // then rejects the second note, which is not a failure.
+  Future<bool> _wasSavedMeanwhile(String? shareId) async {
+    try {
+      return await _isImported(shareId);
+    } catch (_) {
+      return false;
+    }
   }
 
   static void _openImageEditor(Note note) {
@@ -333,14 +606,18 @@ class IntentHandlerService {
   }
 
   /// Create a note directly from shared text (silently saves)
-  Future<void> _createNoteFromSharedText(String sharedText) async {
+  Future<bool> _createNoteFromSharedText(
+    String sharedText,
+    String? shareId,
+  ) async {
     sharedText = sharedText.trim();
     if (sharedText.isEmpty) {
       AppLogger.log('[IntentHandler] Shared text is empty');
-      return;
+      return true;
     }
 
     try {
+      if (await _isImported(shareId)) return true;
       // Create Quill Delta for plain text
       final delta = <Map<String, dynamic>>[];
 
@@ -354,12 +631,15 @@ class IntentHandlerService {
 
       // Create and save the note with the system label
       final note = Note(
+        syncId: shareId,
         title: '',
         content: json.encode(delta),
         plainText: sharedText,
         labels: label.name,
       );
-      await note.save();
+      if (await note.save() < 0) {
+        throw StateError('Failed to save shared text');
+      }
 
       AppLogger.log(
         '[IntentHandler] Created note from shared text: ${note.id}',
@@ -367,12 +647,15 @@ class IntentHandlerService {
 
       // Show confirmation
       _showSuccess(currentAppLocalizations().noteSaved);
+      return true;
     } catch (e) {
       AppLogger.error(
         '[IntentHandler] Error creating note from shared text',
         e,
       );
+      if (await _wasSavedMeanwhile(shareId)) return true;
       _showError(currentAppLocalizations().failedSaveNote);
+      return false;
     }
   }
 
@@ -500,6 +783,7 @@ class IntentHandlerService {
   /// Dispose of subscriptions
   void dispose() {
     _intentDataStreamSubscription?.cancel();
+    AuthService.postSignInState.removeListener(_onSignInChanged);
     _initialized = false;
   }
 }

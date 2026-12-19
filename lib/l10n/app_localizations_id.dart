@@ -154,6 +154,32 @@ class AppLocalizationsId extends AppLocalizations {
   String get couldNotReadFile => 'File ini tidak dapat dibaca. Coba file lain.';
 
   @override
+  String get sharedFilesTooLarge =>
+      'File yang dibagikan terlalu besar. Bagikan maksimal 100 file sekaligus: 50 MB per file, total 500 MB.';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count kiriman tidak ditambahkan karena kiriman sebelumnya masih diproses. Silakan bagikan lagi nanti.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count kiriman sebelumnya tidak ditambahkan karena Better Keep tidak dapat memastikan akun pemiliknya. Kiriman itu mungkin dari orang lain yang menggunakan perangkat ini. Tambahkan ke catatan Anda?',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile =>
       'File ini tidak dapat dibuka. Silakan coba lagi.';
 

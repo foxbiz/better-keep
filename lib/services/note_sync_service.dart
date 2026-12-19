@@ -39,6 +39,7 @@ import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/services/auth_service.dart';
 import 'package:better_keep/services/attachment_storage_repository.dart';
 import 'package:better_keep/services/async_keyed_serializer.dart';
+import 'package:better_keep/services/e2ee/attachment_ciphertext.dart';
 import 'package:better_keep/services/e2ee/crypto_primitives.dart';
 import 'package:better_keep/services/e2ee/e2ee_service.dart';
 import 'package:better_keep/services/e2ee/note_encryption.dart';
@@ -236,6 +237,7 @@ class NoteSyncService {
     String source,
     Note note, {
     String? expectedContentHash,
+    bool force = false,
   }) async {
     final batch = await _newDownloadBatch();
     try {
@@ -244,6 +246,7 @@ class NoteSyncService {
         note,
         batch,
         expectedContentHash: expectedContentHash,
+        force: force,
       );
     } finally {
       await batch.finish();
@@ -1838,6 +1841,8 @@ class NoteSyncService {
       _onE2EEReadinessChange,
     );
     PlanService.instance.statusNotifier.removeListener(_onSubscriptionChange);
+    _readableLocalFiles.clear();
+    _readableLocalFilesKey = null;
     _initialized = false;
     _initializationGate.reset();
     _initialHydration.reset();
@@ -4211,8 +4216,17 @@ class NoteSyncService {
         // then check if the underlying bytes are E2EE-encrypted
         try {
           final bytes = await readEncryptedBytes(fixedLocalPath);
-          if (classifyAttachmentCiphertext(bytes) ==
-              AttachmentCiphertextKind.e2ee) {
+          final e2ee = E2EEService.instance;
+          final key = e2ee.isCryptoReady ? e2ee.deviceManager.getUMK() : null;
+          // A matching content hash already proves these bytes are plaintext.
+          final verified =
+              expectedContentHash != null &&
+              sync.contentHash == expectedContentHash;
+          if (!verified &&
+              (classifyAttachmentCiphertext(bytes) ==
+                      AttachmentCiphertextKind.e2ee ||
+                  (key != null &&
+                      await _isSealedLocalFile(fixedLocalPath, bytes, key)))) {
             // File appears E2EE-encrypted - it was saved incorrectly, re-download
             requireCloudOperation();
             // Keep the old bytes until a validated replacement is persisted.
@@ -4277,11 +4291,14 @@ class NoteSyncService {
 
       Uint8List bytes = downloadedBytes;
 
-      // Decrypt if E2EE is enabled and file appears encrypted
+      // The heuristic only decides whether an attachment can be accepted
+      // without a key. With one, authentication decides.
       final e2ee = E2EEService.instance;
-      final ciphertextKind = classifyAttachmentCiphertext(bytes);
+      final umk = e2ee.isCryptoReady ? e2ee.deviceManager.getUMK() : null;
 
-      if (ciphertextKind == AttachmentCiphertextKind.e2ee) {
+      if (umk != null ||
+          classifyAttachmentCiphertext(bytes) ==
+              AttachmentCiphertextKind.e2ee) {
         if (!e2ee.isCryptoReady) {
           AppLogger.log(
             "Cannot decrypt attachment - E2EE not ready: $localPath",
@@ -4295,7 +4312,6 @@ class NoteSyncService {
           );
         }
 
-        final umk = e2ee.deviceManager.getUMK();
         if (umk == null) {
           AppLogger.log(
             "Cannot decrypt attachment - UMK not available: $localPath",
@@ -4310,8 +4326,25 @@ class NoteSyncService {
         }
 
         try {
-          bytes = await FileEncryption.decryptBytes(bytes, umk);
-          AppLogger.log("Decrypted attachment: $localPath");
+          final opened = await openStoredAttachment(bytes, umk);
+          bytes = opened.bytes;
+          if (!opened.authenticated &&
+              expectedContentHash == null &&
+              sync != null &&
+              await _wouldLoseReadableFile(sync, bytes, umk)) {
+            // Nothing proves what was downloaded. Keep the file this device has.
+            AppLogger.log('Kept local attachment: unverified remote content');
+            final kept = await FileUtils.fixPath(sync.localPath);
+            return force
+                ? FileDownloadResult(
+                    DownloadResult.temporaryFailure,
+                    null,
+                    RemoteNoteFailureCategory.decryption,
+                    'attachment-format-ambiguous',
+                  )
+                : FileDownloadResult(DownloadResult.success, kept);
+          }
+          AppLogger.log("Opened attachment: $localPath");
         } catch (e) {
           AppLogger.log("Failed to decrypt attachment: $e - will retry later");
           // Fail download rather than save encrypted garbage
@@ -4410,6 +4443,56 @@ class NoteSyncService {
         RemoteNoteFailureCategory.attachment,
         'attachment-download-exception',
       );
+    }
+  }
+
+  // Downloads always write a new file name, so a file proven readable under a
+  // key never becomes ciphertext of that key later. Proof is kept per key.
+  final _readableLocalFiles = <String>{};
+  String? _readableLocalFilesKey;
+
+  Future<bool> _isSealedLocalFile(
+    String path,
+    Uint8List bytes,
+    Uint8List key,
+  ) async {
+    final keyId = FileSyncTrack.computeHash(key);
+    if (_readableLocalFilesKey != keyId) {
+      _readableLocalFiles.clear();
+      _readableLocalFilesKey = keyId;
+    }
+    if (_readableLocalFiles.contains(path)) return false;
+    if (await isSealedWith(bytes, key)) return true;
+    if (_readableLocalFilesKey == keyId) _readableLocalFiles.add(path);
+    return false;
+  }
+
+  @visibleForTesting
+  void forgetReadableLocalFilesForTesting() {
+    _readableLocalFiles.clear();
+    _readableLocalFilesKey = null;
+  }
+
+  /// Whether replacing this device's file with unauthenticated [remote] bytes
+  /// could destroy content. Missing, empty and unreadable files have none left,
+  /// and ciphertext saved by mistake is readable only from its remote copy.
+  Future<bool> _wouldLoseReadableFile(
+    FileSyncTrack sync,
+    Uint8List remote,
+    Uint8List key,
+  ) async {
+    final remoteHash = FileSyncTrack.computeHash(remote);
+    if (remoteHash == sync.contentHash) return false;
+    try {
+      final fs = await fileSystem();
+      final path = await FileUtils.fixPath(sync.localPath);
+      if (!await fs.exists(path)) return false;
+      final local = await readEncryptedBytes(path);
+      return local.isNotEmpty &&
+          FileSyncTrack.computeHash(local) != remoteHash &&
+          !await isSealedWith(local, key);
+    } catch (_) {
+      return false;
     }
   }
 

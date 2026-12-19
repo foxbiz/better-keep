@@ -18,6 +18,21 @@ enum ImageShareInbox {
   static func pending() throws -> [[String: Any]] { try store().pending() }
   static func complete(_ id: String) throws { try store().complete(id) }
   static func failed(_ id: String) throws -> Int { try store().failed(id) }
+  static func setOwner(_ owner: ImageShareOwner) throws { try store().setOwner(owner) }
+  static func seal() throws { try store().seal() }
+  static func unowned() throws -> [String] { try store().unowned() }
+  static func adopt(_ ids: [String]) throws { try store().adopt(ids) }
+}
+
+/// The local library a batch was shared into and, once known, its account.
+/// Sign-out replaces the library, so only the account can match a later one.
+struct ImageShareOwner: Codable, Equatable {
+  let library: String
+  var account: String?
+
+  func mayEnter(_ current: ImageShareOwner) -> Bool {
+    account.map { $0 == current.account } ?? (library == current.library)
+  }
 }
 
 enum ImageShareError: Error { case unavailable, tooLarge, timedOut }
@@ -59,32 +74,124 @@ struct ImageShareStore {
     return root.appendingPathComponent(id, isDirectory: true)
   }
 
+  // The extension often runs without the app, so the open library is kept in
+  // this file. Every sign-out removes it first. Without it a batch has no owner.
+  private var marker: URL { root.appendingPathComponent("owner.json") }
+
+  private static func readOwner(_ url: URL) throws -> ImageShareOwner? {
+    try readIfPresent(url).flatMap { try? JSONDecoder().decode(ImageShareOwner.self, from: $0) }
+  }
+
+  private static func writeOwner(_ owner: ImageShareOwner, to url: URL) throws {
+    try write(JSONEncoder().encode(owner), to: url)
+  }
+
+  private static func ownerFile(_ directory: URL) -> URL {
+    directory.appendingPathComponent("owner.json")
+  }
+
+  /// The owner is fixed here, before any image is copied. Copying may end after
+  /// the library was replaced.
+  func create(_ id: String) throws -> URL {
+    let directory = try directory(id)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try Self.protect(directory)
+    if let owner = try? Self.readOwner(marker) {
+      try Self.writeOwner(owner, to: Self.ownerFile(directory))
+    }
+    return directory
+  }
+
+  func setOwner(_ owner: ImageShareOwner) throws {
+    if (try? Self.readOwner(marker)) != owner { try Self.writeOwner(owner, to: marker) }
+    claimForAccount(owner)
+  }
+
+  /// Must succeed before the open library is replaced.
+  func seal() throws {
+    if let owner = try? Self.readOwner(marker) { claimForAccount(owner) }
+    do { try FileManager.default.removeItem(at: marker) }
+    catch let error as CocoaError where error.code == .fileNoSuchFile {}
+  }
+
+  // Notes of a library belong to the account that signs in to it. So do batches
+  // shared into it. One that cannot be updated now is asked about later.
+  private func claimForAccount(_ owner: ImageShareOwner) {
+    guard owner.account != nil, let directories = try? directories() else { return }
+    for directory in directories {
+      let file = Self.ownerFile(directory)
+      guard let old = try? Self.readOwner(file), old.account == nil, old.library == owner.library else { continue }
+      try? Self.writeOwner(owner, to: file)
+    }
+  }
+
+  private func directories() throws -> [URL] {
+    let keys: [URLResourceKey] = [.creationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
+    return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: keys).filter {
+      guard UUID(uuidString: $0.lastPathComponent) != nil else { return false }
+      let values = try $0.resourceValues(forKeys: Set(keys))
+      return values.isDirectory == true && values.isSymbolicLink != true
+    }
+  }
+
+  private static func names(_ data: Data?) -> [String]? {
+    guard let names = data.flatMap({ try? JSONDecoder().decode([String].self, from: $0) }),
+      !names.isEmpty, names.count <= 50, names.allSatisfy(safeName) else { return nil }
+    return names
+  }
+
+  /// Complete batches that no account can claim by itself. Only the user can say.
+  func unowned() throws -> [String] {
+    guard let current = try Self.readOwner(marker) else { return [] }
+    return try directories().filter { directory in
+      guard let data = try? Self.readIfPresent(directory.appendingPathComponent("ready.json")),
+        Self.names(data) != nil, let count = try? attempts(directory), count < Self.maxAttempts
+      else { return false }
+      // An owner that cannot be read now may still exist.
+      guard case let .success(owner) = Result(catching: { try Self.readOwner(Self.ownerFile(directory)) })
+      else { return false }
+      return owner.map { $0.account == nil && $0.library != current.library } ?? true
+    }.map(\.lastPathComponent)
+  }
+
+  func adopt(_ ids: [String]) throws {
+    guard let current = try Self.readOwner(marker) else { return }
+    for id in try unowned() where ids.contains(id) {
+      try Self.writeOwner(current, to: Self.ownerFile(directory(id)))
+    }
+  }
+
+  /// Batches of the open library. Others stay untouched until their account returns.
   func pending(now: Date = Date()) throws -> [[String: Any]] {
-    let directories = try FileManager.default.contentsOfDirectory(
-      at: root, includingPropertiesForKeys: [.creationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
-    )
+    let current = (try? Self.readOwner(marker)) ?? nil
+    let directories = try directories()
     var batches: [(Date, String, [String: Any])] = []
     for directory in directories {
-      guard UUID(uuidString: directory.lastPathComponent) != nil else { continue }
-      let values = try directory.resourceValues(forKeys: [.creationDateKey, .isDirectoryKey, .isSymbolicLinkKey])
-      guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
-      let created = values.creationDate ?? now
+      let created = try directory.resourceValues(forKeys: [.creationDateKey]).creationDate ?? now
       let age = now.timeIntervalSince(created)
-      if age > Self.retention {
-        try FileManager.default.removeItem(at: directory)
+      let owner = (try? Self.readOwner(Self.ownerFile(directory))) ?? nil
+      let ours = current.flatMap { owner?.mayEnter($0) } ?? false
+      let ready: Data?
+      let count: Int
+      do {
+        ready = try Self.readIfPresent(directory.appendingPathComponent("ready.json"))
+        count = try attempts(directory)
+      } catch {
+        // Keep this batch for retry without blocking other shares. A locked device
+        // also ends here, so only a batch known to be ours may expire.
+        if ours && age > Self.retention { try FileManager.default.removeItem(at: directory) }
         continue
       }
-      let marker = directory.appendingPathComponent("ready.json")
-      let markerData: Data?
-      do { markerData = try Self.readIfPresent(marker) }
-      catch { continue } // Keep this batch for retry without blocking other shares.
-      let names = markerData.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
-      let valid = names.map { !$0.isEmpty && $0.count <= 50 && $0.allSatisfy(Self.safeName) } ?? false
-      if !valid && age > Self.partialRetention {
-        try FileManager.default.removeItem(at: directory)
+      guard let names = Self.names(ready) else {
+        if age > Self.partialRetention { try FileManager.default.removeItem(at: directory) }
         continue
       }
-      guard valid, let names, let count = try? attempts(directory), count < Self.maxAttempts else { continue }
+      guard count < Self.maxAttempts else {
+        if age > Self.retention { try FileManager.default.removeItem(at: directory) }
+        continue
+      }
+      // A complete batch never expires: its account may return at any time.
+      guard ours else { continue }
       let paths = names.map { directory.appendingPathComponent($0).path }
       batches.append((created, directory.lastPathComponent, ["id": directory.lastPathComponent, "paths": paths]))
     }

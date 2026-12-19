@@ -38,6 +38,7 @@ import 'package:better_keep/services/checklist_delta_codec.dart';
 import 'package:better_keep/services/checkbox_service.dart';
 import 'package:better_keep/services/due_reminder_presenter.dart';
 import 'package:better_keep/services/image_attachment_preparation_service.dart';
+import 'package:better_keep/services/lock_draft_store.dart';
 import 'package:better_keep/services/monetization/monetization.dart';
 import 'package:better_keep/services/note_content_merge.dart';
 import 'package:better_keep/services/note_search_delta_composer.dart';
@@ -72,6 +73,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:metadata_fetch/metadata_fetch.dart';
 import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
+import 'package:uuid/uuid.dart';
 
 /// Lets the owner of a [NoteEditor] close it as its back button would.
 class NoteEditorHandle {
@@ -146,6 +148,7 @@ class _NoteEditorState extends State<NoteEditor>
   Future<void>? _pendingLockRemovalOperation;
   String? _pendingLockPin;
   bool _choosingLockPin = false;
+  String? _lockDraftId;
   bool _isLockQueued = false;
   bool _isLockRemovalQueued = false;
   bool _isClosing = false;
@@ -196,6 +199,12 @@ class _NoteEditorState extends State<NoteEditor>
   bool get _cannotEdit =>
       _cannotEditAfterRecovery || _note.readOnly || _note.trashed;
   String? _baseStoredTitle;
+
+  // The latest editor text in the database and how many captures existed when
+  // it was stored. A queued save captured before that does not derive from its
+  // own base any more.
+  int _captures = 0;
+  ({_NoteEditorSaveSnapshot snapshot, int captures})? _lastStored;
   bool _storedMergeQueued = false;
   bool _storedMergeAdoptsMetadata = false;
   bool _checklistLayoutSyncScheduled = false;
@@ -1617,21 +1626,41 @@ class _NoteEditorState extends State<NoteEditor>
       stored.content,
       fallbackTitle: stored.title,
     );
+    final last = _lastStored;
+    final own = last != null && snapshot.capture <= last.captures
+        ? last.snapshot
+        : null;
+    // An open editor may have stored newer text than this save holds.
+    final local = own != null && own.capture > snapshot.capture
+        ? own
+        : snapshot;
     final merged = mergeNoteEditorContent(
-      base: NoteEditorContent.parse(
-        snapshot.baseContent,
-        fallbackTitle: snapshot.baseTitle,
-      ),
-      local: NoteEditorContent.parse(snapshot.content),
+      base: own != null
+          ? NoteEditorContent.parse(own.content)
+          : NoteEditorContent.parse(
+              snapshot.baseContent,
+              fallbackTitle: snapshot.baseTitle,
+            ),
+      local: NoteEditorContent.parse(local.content),
       remote: remote,
+    );
+    final remoteSnapshot = _NoteEditorSaveSnapshot(
+      remote.title,
+      remote.encode(),
     );
     _baseStoredContent = stored.content;
     _baseStoredTitle = stored.title;
+    _savedEditorContent = remoteSnapshot.content;
+    _note
+      ..title = stored.title
+      ..content = stored.content
+      ..plainText = remoteSnapshot.plainText;
     return _NoteEditorSaveSnapshot(
       merged.title,
       merged.encode(),
       baseContent: stored.content,
       baseTitle: stored.title,
+      capture: ++_captures,
     );
   }
 
@@ -1825,6 +1854,24 @@ class _NoteEditorState extends State<NoteEditor>
     }
     // For other links, use default behavior
     return defaultLinkActionPickerDelegate(context, link, node);
+  }
+
+  Future<bool> _changeRecordings(Future<void> Function() change) async {
+    try {
+      await change();
+    } catch (error, stackTrace) {
+      AppLogger.error('Failed to change a recording', error, stackTrace);
+      if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
+      return false;
+    }
+    if (mounted) setState(() {});
+    return true;
+  }
+
+  Future<void> _deleteRecording(int index, String src) async {
+    if (!await _changeRecordings(() => _note.removeRecording(src))) return;
+    _audioPlayerKeys.remove(src);
+    if (mounted) _removeAudioTagsForIndex(index);
   }
 
   /// Remove audio link tags from document when a recording is deleted
@@ -2471,24 +2518,17 @@ class _NoteEditorState extends State<NoteEditor>
                                       _note.decryptAttachmentForSession,
                                   onDelete: _cannotEditAfterRecovery
                                       ? null
-                                      : () async {
-                                          _removeAudioTagsForIndex(index);
-                                          await _note.removeRecording(
-                                            recording.src,
-                                          );
-                                          _audioPlayerKeys.remove(
-                                            recording.src,
-                                          );
-                                          setState(() {});
-                                        },
+                                      : () => _deleteRecording(
+                                          index,
+                                          recording.src,
+                                        ),
                                   onUpdate: _cannotEditAfterRecovery
                                       ? null
-                                      : (updatedRecording) async {
-                                          await _note.updateRecording(
+                                      : (updatedRecording) => _changeRecordings(
+                                          () => _note.updateRecording(
                                             updatedRecording,
-                                          );
-                                          setState(() {});
-                                        },
+                                          ),
+                                        ),
                                 );
                               }),
                             ],
@@ -2757,7 +2797,7 @@ class _NoteEditorState extends State<NoteEditor>
   _NoteEditorSaveSnapshot _captureSaveSnapshot() => _editorSnapshot(
     _titleController.text,
     _controller.document,
-  ).derivedFrom(_baseStoredContent, _baseStoredTitle);
+  ).derivedFrom(_baseStoredContent, _baseStoredTitle, ++_captures);
 
   _NoteEditorSaveSnapshot _editorSnapshot(String title, Document document) {
     final contentDelta = document.toDelta().toJson();
@@ -2795,6 +2835,59 @@ class _NoteEditorState extends State<NoteEditor>
       }
     });
     return completer.future;
+  }
+
+  /// Edits stay out of the note until it is locked, so they are kept encrypted
+  /// in case the app is killed while the PIN dialog is open.
+  void _keepLockDraft() {
+    if (!LockDraftStore.isSupported) return;
+    _saveTail = _saveTail.then((_) async {
+      if (!mounted || !_choosingLockPin || _note.locked || _savedAsCopy) return;
+      try {
+        final snapshot = _captureSaveSnapshot();
+        final isNew = _note.id == null;
+        if (snapshot.content == _savedEditorContent ||
+            snapshot.content == _initialDraftContent ||
+            (isNew && snapshot.isEmpty)) {
+          return;
+        }
+        final id = isNew
+            ? _note.syncId ??= const Uuid().v4()
+            : const Uuid().v4();
+        final kept = await LockDraftStore.put(
+          AppState.db,
+          LockDraft(
+            id: id,
+            title: snapshot.title,
+            content: snapshot.content,
+            noteId: _note.id,
+            syncId: _note.syncId,
+            baseTitle: snapshot.baseTitle,
+            baseContent: snapshot.baseContent,
+            labels: _note.labels,
+            color: _note.color.toARGB32(),
+            pinned: _note.pinned,
+            archived: _note.archived,
+            readOnly: _note.readOnly,
+          ),
+          replaces: _lockDraftId,
+        );
+        if (kept) _lockDraftId = id;
+      } catch (error) {
+        AppLogger.log('Unsaved edits not kept (${error.runtimeType})');
+      }
+    });
+  }
+
+  Future<void> _discardLockDraft() async {
+    final id = _lockDraftId;
+    if (id == null) return;
+    try {
+      await LockDraftStore.remove(AppState.db, id);
+      _lockDraftId = null;
+    } catch (error) {
+      AppLogger.log('Saved draft not removed (${error.runtimeType})');
+    }
   }
 
   Future<void> _enqueueLock(String password) {
@@ -2938,6 +3031,7 @@ class _NoteEditorState extends State<NoteEditor>
             : NoteEditorActionService.cloneAttachments(originals);
       }
       copy = Note(
+        syncId: _note.id == null ? null : _lockDraftId,
         title: snapshot.title,
         content: snapshot.content,
         plainText: snapshot.plainText,
@@ -2948,7 +3042,7 @@ class _NoteEditorState extends State<NoteEditor>
       if (password == null) {
         saved = await copy.save() >= 0;
       } else {
-        await copy.lock(password);
+        await copy.lock(password, draftId: _lockDraftId);
         saved = copy.id != null;
       }
     } catch (error, stackTrace) {
@@ -2991,7 +3085,23 @@ class _NoteEditorState extends State<NoteEditor>
     }
   }
 
+  void _markStored(_NoteEditorSaveSnapshot captured) {
+    final last = _lastStored?.snapshot;
+    _lastStored = (
+      snapshot: last != null && last.capture > captured.capture
+          ? last
+          : captured,
+      captures: _captures,
+    );
+  }
+
   Future<bool> _persistSnapshot(_NoteEditorSaveSnapshot snapshot) async {
+    if (!await _storeSnapshot(snapshot)) return false;
+    await _discardLockDraft();
+    return true;
+  }
+
+  Future<bool> _storeSnapshot(_NoteEditorSaveSnapshot snapshot) async {
     if (_savedAsCopy) return true;
     final lockPin = _pendingLockPin;
     if (lockPin == null &&
@@ -3020,6 +3130,7 @@ class _NoteEditorState extends State<NoteEditor>
 
     try {
       var current = snapshot;
+      var captured = snapshot;
       for (var attempt = 0; ; attempt++) {
         try {
           if (lockPin != null) {
@@ -3031,6 +3142,7 @@ class _NoteEditorState extends State<NoteEditor>
                 plainText: current.plainText,
                 baseContent: current.baseContent,
               ),
+              draftId: _lockDraftId,
             );
             _pendingLockPin = null;
           } else {
@@ -3045,6 +3157,7 @@ class _NoteEditorState extends State<NoteEditor>
           _savedEditorContent = current.content;
           _baseStoredContent = current.content;
           _baseStoredTitle = current.title;
+          _markStored(captured);
           return true;
         } on NoteEditorBaseChanged {
           if (attempt >= 4) {
@@ -3053,8 +3166,9 @@ class _NoteEditorState extends State<NoteEditor>
             return false;
           }
           if (mounted && await _mergeStoredRevision(adoptMetadata: true)) {
-            current = _captureSaveSnapshot();
+            current = captured = _captureSaveSnapshot();
             if (lockPin == null && _savedEditorContent == current.content) {
+              _markStored(captured);
               return true;
             }
             continue;
@@ -3063,6 +3177,10 @@ class _NoteEditorState extends State<NoteEditor>
             final merged = await _mergeSnapshotWithoutEditor(current);
             if (merged != null) {
               current = merged;
+              if (lockPin == null && _savedEditorContent == current.content) {
+                _markStored(captured);
+                return true;
+              }
               continue;
             }
           }
@@ -3149,9 +3267,18 @@ class _NoteEditorState extends State<NoteEditor>
     );
     if (restoreEditorFocus && mounted) _focusNode.requestFocus();
     if (color == null || !mounted) return;
-    await _note.updateMetadata((note) => note.color = color);
-    if (!mounted) return;
-    setState(() => _backgroundColor = color);
+    await _changeMetadata((note) => note.color = color);
+    if (mounted) setState(() => _backgroundColor = _note.color);
+  }
+
+  Future<void> _changeMetadata(void Function(Note note) change) async {
+    try {
+      await _note.updateMetadata(change);
+    } catch (error, stackTrace) {
+      AppLogger.error('Failed to change note metadata', error, stackTrace);
+      if (mounted) snackbar(context.l10n.errorSavingNote, Colors.red);
+    }
+    if (mounted) setState(() {});
   }
 
   Future<void> _editReminder() async {
@@ -3175,7 +3302,7 @@ class _NoteEditorState extends State<NoteEditor>
 
   void _togglePinned() {
     final pinned = !_note.pinned;
-    unawaited(_note.updateMetadata((note) => note.pinned = pinned));
+    unawaited(_changeMetadata((note) => note.pinned = pinned));
     setState(() {});
   }
 
@@ -3190,7 +3317,7 @@ class _NoteEditorState extends State<NoteEditor>
     final selected = selectedLabels.toSet();
     final removed = initial.difference(selected);
     final added = selected.difference(initial);
-    await _note.updateMetadata((note) {
+    await _changeMetadata((note) {
       final current =
           note.labels?.split(',').where((label) => label.isNotEmpty).toSet() ??
           <String>{};
@@ -3200,7 +3327,6 @@ class _NoteEditorState extends State<NoteEditor>
                 ..addAll(added))
               .join(',');
     });
-    if (mounted) setState(() {});
   }
 
   Future<void> _fetchMetadata(String url) async {
@@ -3769,16 +3895,14 @@ class _NoteEditorState extends State<NoteEditor>
 
   Future<void> _setArchived(bool value) async {
     if (!await _enqueueSave()) return;
-    await _note.updateMetadata((note) => note.archived = value);
-    if (mounted) setState(() {});
+    await _changeMetadata((note) => note.archived = value);
   }
 
   Future<void> _setReadOnly(bool value) async {
     if (_cannotEditAfterRecovery || !await _enqueueSave()) return;
     if (_cannotEditAfterRecovery) return;
-    await _note.updateMetadata((note) => note.readOnly = value);
-    _controller.readOnly = _cannotEdit;
-    if (mounted) setState(() {});
+    await _changeMetadata((note) => note.readOnly = value);
+    if (mounted) setState(() => _controller.readOnly = _cannotEdit);
   }
 
   Future<void> _setLocked(bool value) async {
@@ -3787,6 +3911,7 @@ class _NoteEditorState extends State<NoteEditor>
       if (_choosingLockPin) return;
       _choosingLockPin = true;
       _changeTimer?.cancel();
+      _keepLockDraft();
       String? password;
       try {
         final lockedNotes = await Note.get(NoteType.locked);
@@ -3958,20 +4083,26 @@ class _NoteEditorSaveSnapshot {
   final String content;
   final String? baseContent;
   final String? baseTitle;
+  final int capture;
   _NoteEditorSaveSnapshot(
     this.title,
     this.content, {
     this.baseContent,
     this.baseTitle,
+    this.capture = 0,
   });
 
-  _NoteEditorSaveSnapshot derivedFrom(String? content, String? title) =>
-      _NoteEditorSaveSnapshot(
-        this.title,
-        this.content,
-        baseContent: content,
-        baseTitle: title,
-      );
+  _NoteEditorSaveSnapshot derivedFrom(
+    String? content,
+    String? title,
+    int capture,
+  ) => _NoteEditorSaveSnapshot(
+    this.title,
+    this.content,
+    baseContent: content,
+    baseTitle: title,
+    capture: capture,
+  );
 
   // Most snapshots are compared only. Decode the captured value on demand
   // so deferred saves always derive text from the same immutable revision.

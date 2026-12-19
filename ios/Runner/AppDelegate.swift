@@ -44,6 +44,22 @@ import flutter_local_notifications
           switch call.method {
           case "pending":
             result(try ImageShareInbox.pending())
+          case "owner":
+            guard let owner = call.arguments as? [String: Any], let library = owner["library"] as? String else {
+              result(FlutterError(code: "invalid_share", message: "Missing library", details: nil))
+              return
+            }
+            try ImageShareInbox.setOwner(
+              ImageShareOwner(library: library, account: owner["account"] as? String))
+            result(nil)
+          case "seal":
+            try ImageShareInbox.seal()
+            result(nil)
+          case "unowned":
+            result(try ImageShareInbox.unowned())
+          case "adopt":
+            try ImageShareInbox.adopt(call.arguments as? [String] ?? [])
+            result(nil)
           case "complete", "failed":
             guard let id = call.arguments as? String else {
               result(FlutterError(code: "invalid_share", message: "Missing share ID", details: nil))

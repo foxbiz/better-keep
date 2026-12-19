@@ -154,6 +154,32 @@ class AppLocalizationsTr extends AppLocalizations {
   String get couldNotReadFile => 'Bu dosya okunamadı. Başka bir dosya deneyin.';
 
   @override
+  String get sharedFilesTooLarge =>
+      'Paylaşılan dosyalar çok büyük. Tek seferde en fazla 100 dosya paylaşın: dosya başına 50 MB, toplam 500 MB.';
+
+  @override
+  String sharesNotAdded(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Önceki paylaşımlar hâlâ işlendiği için $count paylaşım eklenmedi. Lütfen daha sonra tekrar paylaşın.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String unownedShares(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Better Keep hangi hesaba ait olduğunu belirleyemediği için önceki $count paylaşım eklenmedi. Bu cihazı kullanan başka birine ait olabilir. Notlarınıza eklensin mi?',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String get couldNotOpenFile => 'Bu dosya açılamadı. Lütfen tekrar deneyin.';
 
   @override

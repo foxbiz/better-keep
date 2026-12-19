@@ -23,6 +23,7 @@ import 'package:better_keep/services/reminder_coordinator.dart';
 import 'package:better_keep/services/encrypted_file_storage.dart';
 import 'package:better_keep/services/file_system.dart';
 import 'package:better_keep/services/local_data_encryption.dart';
+import 'package:better_keep/services/lock_draft_store.dart';
 import 'package:better_keep/services/legacy_sketch_migration_service.dart';
 import 'package:better_keep/services/note_share_service.dart';
 import 'package:better_keep/services/note_lock_transaction_service.dart';
@@ -208,6 +209,17 @@ extension NoteEventData on NoteEvent {
 }
 
 enum NoteType { all, archived, trashed, pinned, locked, reminder }
+
+typedef _NoteMetadata = ({
+  bool pinned,
+  bool archived,
+  bool trashed,
+  bool readOnly,
+  bool completed,
+  String? labels,
+  Color color,
+  Reminder? reminder,
+});
 
 class Note extends BaseModel<Note> {
   static int _lastAllocatedId = 0;
@@ -1307,10 +1319,16 @@ class Note extends BaseModel<Note> {
   ///
   /// The transition is fail-closed: [NoteLockException] is thrown unless all
   /// required files are staged, verified, and committed atomically.
-  Future<void> lock(String password, {NoteLockEdit? edit}) =>
-      _enqueueMutation(() => _lockWithinMutation(password, edit));
+  /// Removes the encrypted draft [draftId] together with the lock commit, so
+  /// its text cannot come back unlocked.
+  Future<void> lock(String password, {NoteLockEdit? edit, String? draftId}) =>
+      _enqueueMutation(() => _lockWithinMutation(password, edit, draftId));
 
-  Future<void> _lockWithinMutation(String password, NoteLockEdit? edit) async {
+  Future<void> _lockWithinMutation(
+    String password,
+    NoteLockEdit? edit,
+    String? draftId,
+  ) async {
     if (_locked) {
       return;
     }
@@ -1468,6 +1486,7 @@ class Note extends BaseModel<Note> {
         expectedRow: expectedRow,
         wasNew: wasNew,
         replacements: activeRecord.replacements,
+        draftId: draftId,
       );
       databaseCommitted = true;
 
@@ -1563,8 +1582,10 @@ class Note extends BaseModel<Note> {
     required Map<String, Object?>? expectedRow,
     required bool wasNew,
     required List<NoteLockFileReplacement> replacements,
+    String? draftId,
   }) async {
     await AppState.db.transaction((transaction) async {
+      if (draftId != null) await LockDraftStore.remove(transaction, draftId);
       if (wasNew) {
         final existing = await transaction.query(
           model,
@@ -2821,37 +2842,33 @@ class Note extends BaseModel<Note> {
       (item) => identical(item.sketch, sketch),
     );
     await _removeAttachment(attachment, base);
-    await _deleteSketchFiles(sketch);
+    await _retireSketchFiles(sketch);
     return attachment;
   });
 
-  /// Deletes local files associated with a sketch (preview image, strokes file, background image).
-  Future<void> _deleteSketchFiles(SketchData sketch) async {
+  // Other notes, such as a recovery copy or a duplicate, can share these files,
+  // and open pages may still read them. Startup cleanup deletes them once no
+  // stored note refers to them.
+  Future<void> _retireSketchFiles(SketchData sketch) async {
     try {
-      final fs = await fileSystem();
-      final files = <String>[];
-
-      if (sketch.previewImage != null && sketch.previewImage!.isNotEmpty) {
-        files.add(sketch.previewImage!);
+      final journal = PendingAttachmentSourceCleanupJournal(
+        await AppState.prefs,
+      );
+      for (final file in {
+        sketch.previewImage,
+        sketch.strokesFilePath,
+        sketch.backgroundImage,
+      }) {
+        if (file == null || file.isEmpty || file.startsWith('http')) continue;
+        await journal.put(
+          PendingAttachmentSourceCleanupRecord(
+            cleanupId: file,
+            sourcePath: file,
+          ),
+        );
       }
-      if (sketch.strokesFilePath != null &&
-          sketch.strokesFilePath!.isNotEmpty) {
-        files.add(sketch.strokesFilePath!);
-      }
-      if (sketch.backgroundImage != null &&
-          sketch.backgroundImage!.isNotEmpty) {
-        files.add(sketch.backgroundImage!);
-      }
-
-      final retained = attachments.expand(_getAttachmentPaths).toSet();
-      for (final file in files) {
-        if (!retained.contains(file) && await fs.exists(file)) {
-          await fs.delete(file);
-          AppLogger.log('Deleted sketch file: $file');
-        }
-      }
-    } catch (e) {
-      AppLogger.error('Error deleting sketch files', e);
+    } catch (error, stackTrace) {
+      AppLogger.error('Sketch files kept for later cleanup', error, stackTrace);
     }
   }
 
@@ -3047,8 +3064,44 @@ class Note extends BaseModel<Note> {
     }
   });
 
-  Future<int> updateMetadata(void Function(Note note) change) {
+  /// Shows [change] at once and takes it back if it cannot be stored. A draft
+  /// that has no row yet keeps it for its first save.
+  Future<int> updateMetadata(void Function(Note note) change) async {
+    final before = _metadata;
     change(this);
+    final changed = _metadata;
+    var result = -1;
+    try {
+      return result = await _storeMetadata(change);
+    } finally {
+      if (result < 0 && id != null) _undoMetadata(changed, before);
+    }
+  }
+
+  _NoteMetadata get _metadata => (
+    pinned: pinned,
+    archived: archived,
+    trashed: trashed,
+    readOnly: readOnly,
+    completed: completed,
+    labels: labels,
+    color: color,
+    reminder: reminder,
+  );
+
+  // Fields that something else changed meanwhile keep their newer value.
+  void _undoMetadata(_NoteMetadata changed, _NoteMetadata before) {
+    if (pinned == changed.pinned) pinned = before.pinned;
+    if (archived == changed.archived) archived = before.archived;
+    if (trashed == changed.trashed) trashed = before.trashed;
+    if (readOnly == changed.readOnly) readOnly = before.readOnly;
+    if (completed == changed.completed) completed = before.completed;
+    if (labels == changed.labels) labels = before.labels;
+    if (color == changed.color) color = before.color;
+    if (identical(reminder, changed.reminder)) reminder = before.reminder;
+  }
+
+  Future<int> _storeMetadata(void Function(Note note) change) {
     return _enqueueMutation(() async {
       for (var attempt = 0; ; attempt++) {
         final noteId = id;
@@ -3062,7 +3115,7 @@ class Note extends BaseModel<Note> {
               );
         if (rows.isEmpty) return _saveWithinMutation();
         final row = rows.single;
-        if (_differentIdentity(row)) return -1;
+        if (_differentIdentity(row)) return _rejectMetadata();
         final stored = await Note.fromJsonAsync(Map<String, dynamic>.from(row));
         final target = stored.locked == _locked ? this : stored;
         if (identical(target, this)) {
@@ -3093,10 +3146,17 @@ class Note extends BaseModel<Note> {
           }
           return result;
         } on NoteEditorBaseChanged {
-          if (attempt >= 4) return -1;
+          if (attempt >= 4) return _rejectMetadata();
         }
       }
     });
+  }
+
+  // Failed writes already say so where they fail.
+  int _rejectMetadata() {
+    AppLogger.log('Note $id changed elsewhere; its metadata was not stored');
+    snackbar(currentAppLocalizations().failedSaveNote, Colors.red);
+    return -1;
   }
 
   Future<void> adoptStoredMetadata() => _enqueueMutation(() async {

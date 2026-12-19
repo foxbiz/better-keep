@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:better_keep/components/note_audio_player.dart';
 import 'package:better_keep/l10n/app_localization_config.dart';
 import 'package:better_keep/models/base_model.dart';
 import 'package:better_keep/models/file_sync_track.dart';
@@ -8,6 +9,7 @@ import 'package:better_keep/models/note.dart';
 import 'package:better_keep/models/note_attachment.dart';
 import 'package:better_keep/models/note_image.dart';
 import 'package:better_keep/models/note_recording.dart';
+import 'package:better_keep/pages/image_viewer.dart';
 import 'package:better_keep/pages/note_editor/note_editor_action_service.dart';
 import 'package:better_keep/models/note_sync_track.dart';
 import 'package:better_keep/models/note_table.dart';
@@ -16,11 +18,13 @@ import 'package:better_keep/pages/note_editor/note_editor.dart';
 import 'package:better_keep/pages/note_editor/note_editor_app_bar.dart';
 import 'package:better_keep/services/external_sync/sync_mutation_journal.dart';
 import 'package:better_keep/services/external_sync/sync_replica_store.dart';
+import 'package:better_keep/services/lock_draft_store.dart';
 import 'package:better_keep/services/note_content_merge.dart';
 import 'package:better_keep/services/note_lock_transaction_service.dart';
 import 'package:better_keep/state.dart';
 import 'package:better_keep/utils/encryption.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -678,12 +682,43 @@ void main() {
         await db.update('note', {'content': draft, 'sync_id': 'replacement'});
         expect(await note.delete(expectedDraftContent: draft), 0);
         expect(await note.updateMetadata((n) => n.pinned = true), -1);
+        expect(note.pinned, isFalse);
         expect(await note.save(), -1);
         final row = (await db.query('note')).single;
         expect(row['sync_id'], 'replacement');
         expect(row['pinned'], 0);
       },
     );
+
+    test('a metadata change that fails undoes only itself', () async {
+      final note = Note(title: 'Note', content: _content('Note', _doc(['a'])));
+      await note.save();
+      await db.update('note', {'sync_id': 'replacement'});
+      final failed = note.updateMetadata(
+        (n) => n
+          ..pinned = true
+          ..labels = 'Mine',
+      );
+      note.labels = 'Newer';
+      expect(note.pinned, isTrue, reason: 'shown before it is stored');
+      expect(await failed, -1);
+      expect(note.pinned, isFalse);
+      expect(note.labels, 'Newer');
+
+      await db.close();
+      await expectLater(
+        note.updateMetadata((n) => n.archived = true),
+        throwsA(anything),
+      );
+      expect(note.archived, isFalse);
+
+      final draft = Note(title: '', content: '');
+      db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath);
+      await Note.createTable(db);
+      AppState.db = db;
+      expect(await draft.updateMetadata((n) => n.pinned = true), -1);
+      expect(draft.pinned, isTrue, reason: 'the first save stores it');
+    });
 
     test('a plain save never undoes a lock made elsewhere', () async {
       final note = Note(title: 'Note', content: _content('Note', _doc(['a'])));
@@ -1069,6 +1104,232 @@ void main() {
       },
     );
 
+    group('edits made before choosing a PIN', () {
+      setUp(() {
+        LockDraftStore.masterKeyOverride = Uint8List.fromList(
+          List.generate(32, (i) => i),
+        );
+        LockDraftStore.simulateRestart();
+        NoteLockJournal.resetQueueForTesting();
+        Note.lockFileOperationsOverride = _NoAttachments();
+      });
+      tearDown(() {
+        LockDraftStore.masterKeyOverride = null;
+        Note.lockFileOperationsOverride = null;
+      });
+
+      Future<List<Map<String, Object?>>> drafts(WidgetTester tester) async =>
+          (await tester.runAsync(() async {
+            final exists = await db.rawQuery(
+              "SELECT 1 FROM sqlite_master WHERE name = 'lock_draft'",
+            );
+            return exists.isEmpty
+                ? <Map<String, Object?>>[]
+                : await db.query('lock_draft');
+          }))!;
+
+      Future<List<Map<String, Object?>>> notes(WidgetTester tester) async =>
+          (await tester.runAsync(() => db.query('note', orderBy: 'id')))!;
+
+      Future<void> openPinDialog(WidgetTester tester, Note note) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(host(note));
+        await settle(tester, () => false, rounds: 20);
+        editorController(tester).replaceText(0, 0, 'private ', null);
+        tester
+            .widget<NoteEditorOverflowMenu>(find.byType(NoteEditorOverflowMenu))
+            .onLockedChanged!(true);
+        await settle(
+          tester,
+          () => find.byType(TextFormField).evaluate().length == 2,
+        );
+        await settle(tester, () => false, rounds: 20);
+      }
+
+      Future<Note> savedNote(WidgetTester tester) async {
+        final note = Note(
+          title: 'Log',
+          content: _content('Log', _doc(['base'])),
+        );
+        await tester.runAsync(() => note.save());
+        return note;
+      }
+
+      Future<void> restart(WidgetTester tester) async {
+        await tester.pumpWidget(const SizedBox());
+        await settle(tester, () => false, rounds: 10);
+        LockDraftStore.simulateRestart();
+        await tester.runAsync(LockDraftStore.recover);
+      }
+
+      Future<void> choosePin(WidgetTester tester) async {
+        await tester.enterText(find.byType(TextFormField).first, '2468');
+        await tester.enterText(find.byType(TextFormField).last, '2468');
+        await tester.tap(find.widgetWithText(ElevatedButton, 'Lock'));
+      }
+
+      testWidgets('are kept encrypted and restored after the app was killed', (
+        tester,
+      ) async {
+        final note = await savedNote(tester);
+        await openPinDialog(tester, note);
+        final draft = (await drafts(tester)).single;
+        expect(draft.values.join(), isNot(contains('private')));
+        expect(
+          (await notes(tester)).single['content'],
+          isNot(contains('private')),
+        );
+
+        // The dialog of this process is still open.
+        await tester.runAsync(LockDraftStore.recover);
+        expect(await drafts(tester), hasLength(1));
+        expect(
+          (await notes(tester)).single['content'],
+          isNot(contains('private')),
+        );
+
+        await restart(tester);
+        final row = (await notes(tester)).single;
+        expect(row['content'], contains('private base'));
+        expect((row['plain_text'] as String).trim(), 'private base');
+        expect(row['locked'], 0);
+        expect(await drafts(tester), isEmpty);
+      });
+
+      testWidgets('are merged with changes from another device', (
+        tester,
+      ) async {
+        final note = await savedNote(tester);
+        await openPinDialog(tester, note);
+        await tester.runAsync(
+          () => applyRemote(
+            note.id!,
+            _content('Log', _doc(['base', 'remote line'])),
+          ),
+        );
+        await restart(tester);
+        final content = (await notes(tester)).single['content'] as String;
+        expect(content, contains('private base'));
+        expect('remote line'.allMatches(content), hasLength(1));
+      });
+
+      testWidgets('restore a note that had never been saved, once', (
+        tester,
+      ) async {
+        await openPinDialog(tester, Note(content: '', labels: 'Work'));
+        expect(await notes(tester), isEmpty);
+        final draft = (await drafts(tester)).single;
+        await restart(tester);
+        final row = (await notes(tester)).single;
+        expect(row['content'], contains('private'));
+        expect(row['labels'], 'Work');
+
+        // As if the app was killed before the draft could be removed.
+        await tester.runAsync(() => db.insert('lock_draft', draft));
+        await restart(tester);
+        expect(await notes(tester), hasLength(1));
+        expect(await drafts(tester), isEmpty);
+      });
+
+      for (final isNew in [false, true]) {
+        testWidgets(
+          'leave with the lock commit (${isNew ? 'new' : 'saved'} note)',
+          (tester) async {
+            final note = isNew ? Note(content: '') : await savedNote(tester);
+            await openPinDialog(tester, note);
+            expect(await drafts(tester), hasLength(1));
+            // Runs right after the commit, where the app could be killed.
+            Future<List<Map<String, Object?>>>? atCommit;
+            Note.lockCommittedNotifierOverride = (_, _) =>
+                atCommit = db.query('lock_draft');
+            addTearDown(() => Note.lockCommittedNotifierOverride = null);
+            await choosePin(tester);
+            await settle(tester, () => atCommit != null, rounds: 1000);
+            expect(atCommit, isNotNull);
+            expect(await tester.runAsync(() => atCommit!), isEmpty);
+            await restart(tester);
+            final row = (await notes(tester)).single;
+            expect(row['locked'], 1);
+            expect(row.values.join(), isNot(contains('private')));
+          },
+        );
+      }
+
+      testWidgets('stay kept when locking fails', (tester) async {
+        final note = await savedNote(tester);
+        await openPinDialog(tester, note);
+        var failed = false;
+        Note.lockBeforeCommitOverride = (_) async {
+          failed = true;
+          throw StateError('full');
+        };
+        addTearDown(() => Note.lockBeforeCommitOverride = null);
+        await choosePin(tester);
+        await settle(tester, () => failed, rounds: 1000);
+        await settle(tester, () => false, rounds: 20);
+        expect(failed, isTrue);
+        expect((await notes(tester)).single['locked'], 0);
+        expect(await drafts(tester), hasLength(1));
+        await tester.pump(const Duration(seconds: 5));
+      });
+
+      testWidgets('are saved normally when the dialog is cancelled', (
+        tester,
+      ) async {
+        final note = await savedNote(tester);
+        await openPinDialog(tester, note);
+        Navigator.of(tester.element(find.byType(TextFormField).first)).pop();
+        await settle(tester, () => false, rounds: 10);
+        expect(await drafts(tester), hasLength(1));
+        await tester.pump(const Duration(seconds: 2));
+        await settle(tester, () => false, rounds: 20);
+        expect(
+          (await notes(tester)).single['content'],
+          contains('private base'),
+        );
+        expect(await drafts(tester), isEmpty);
+      });
+
+      testWidgets('are never written without the account key', (tester) async {
+        LockDraftStore.masterKeyOverride = null;
+        await openPinDialog(tester, await savedNote(tester));
+        expect(await drafts(tester), isEmpty);
+      });
+
+      testWidgets('wait for the right key instead of being dropped', (
+        tester,
+      ) async {
+        await openPinDialog(tester, await savedNote(tester));
+        final key = LockDraftStore.masterKeyOverride;
+        LockDraftStore.masterKeyOverride = Uint8List(32);
+        await restart(tester);
+        expect(await drafts(tester), hasLength(1));
+        LockDraftStore.masterKeyOverride = key;
+        await restart(tester);
+        expect(
+          (await notes(tester)).single['content'],
+          contains('private base'),
+        );
+      });
+
+      testWidgets('become a new note if the note was locked elsewhere', (
+        tester,
+      ) async {
+        await openPinDialog(tester, await savedNote(tester));
+        await tester.runAsync(
+          () => db.update('note', {'locked': 1, 'content': 'remote'}),
+        );
+        await restart(tester);
+        final rows = await notes(tester);
+        expect(rows, hasLength(2));
+        expect(rows.first['content'], 'remote');
+        expect(rows.last['content'], contains('private base'));
+        expect(await drafts(tester), isEmpty);
+      });
+    });
+
     testWidgets('edits to a note locked elsewhere are kept as a new note', (
       tester,
     ) async {
@@ -1272,6 +1533,313 @@ void main() {
       expect(afterClose.labels, 'Closing remote label');
       await tester.pumpWidget(const SizedBox());
       await tester.pump();
+    });
+
+    group('saves still queued when the editor is gone', () {
+      late Note note;
+
+      Future<void> open(WidgetTester tester) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.runAsync(() async {
+          note = Note(
+            title: 'Log',
+            content: _content('Log', _doc(['', 'day two'])),
+          );
+          await note.save();
+        });
+        await tester.pumpWidget(host(note));
+        await settle(tester, () => false, rounds: 20);
+      }
+
+      // The app was sent to the background, which saves immediately. Nothing
+      // reaches the database before the next [settle].
+      void type(WidgetTester tester, int at, String text) {
+        editorController(tester).replaceText(at, 0, text, null);
+        (tester.state(find.byType(NoteEditor)) as WidgetsBindingObserver)
+            .didChangeAppLifecycleState(AppLifecycleState.paused);
+      }
+
+      Future<List<String>> storedLines(WidgetTester tester) async {
+        final content = NoteEditorContent.parse(
+          await storedContent(tester, note.id!),
+        );
+        return _text(content.body).split('\n')..removeLast();
+      }
+
+      testWidgets('keep one copy of the text being typed', (tester) async {
+        await open(tester);
+        type(tester, 0, 'Hel');
+        type(tester, 3, 'lo');
+        await tester.pumpWidget(const SizedBox());
+        await settle(tester, () => false, rounds: 20);
+        expect(await storedLines(tester), ['Hello', 'day two']);
+      });
+
+      testWidgets('keep one copy beside an edit from elsewhere', (
+        tester,
+      ) async {
+        await open(tester);
+        type(tester, 0, 'Hel');
+        type(tester, 3, 'lo');
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(() async {
+          await db.update('note', {
+            'content': _content('Log', _doc(['', 'day two, desktop'])),
+          });
+        });
+        await settle(tester, () => false, rounds: 20);
+        expect(await storedLines(tester), ['Hello', 'day two, desktop']);
+      });
+
+      testWidgets('do not undo a merge the open editor already saved', (
+        tester,
+      ) async {
+        await open(tester);
+        // Holds the second save after the first one, which ran in the editor.
+        final gate = Completer<void>();
+        var saves = 0;
+        Note.syncTriggerOverride = () {
+          if (saves++ > 0) return;
+          unawaited(
+            note
+                .persistSketchMutation(() async {
+                  await gate.future;
+                  throw StateError('released');
+                })
+                .catchError((Object _) {}),
+          );
+        };
+        type(tester, 0, 'Hel');
+        type(tester, 3, 'lo');
+        editorController(tester).replaceText(5, 0, ' again', null);
+        await tester.runAsync(() async {
+          await db.update('note', {
+            'content': _content('Log', _doc(['', 'day two, desktop'])),
+          });
+        });
+        await settle(tester, () => saves > 0);
+        expect(await storedLines(tester), ['Hello again', 'day two, desktop']);
+        await tester.pumpWidget(const SizedBox());
+        gate.complete();
+        await settle(tester, () => false, rounds: 20);
+        expect(await storedLines(tester), ['Hello again', 'day two, desktop']);
+      });
+    });
+
+    // Recordings need the plugin only to exist; nothing is played.
+    void mockAudioPlayers(WidgetTester tester) {
+      const name = 'xyz.luan/audioplayers';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final channels = <String>{};
+      void mock(String channel, [void Function(MethodCall call)? onCall]) {
+        channels.add(channel);
+        messenger.setMockMethodCallHandler(MethodChannel(channel), (
+          call,
+        ) async {
+          onCall?.call(call);
+          return null;
+        });
+      }
+
+      mock('$name.global');
+      mock('$name.global/events');
+      mock(name, (call) {
+        if (call.method != 'create') return;
+        mock('$name/events/${(call.arguments as Map)['playerId']}');
+      });
+      addTearDown(() {
+        for (final channel in channels) {
+          messenger.setMockMethodCallHandler(MethodChannel(channel), null);
+        }
+      });
+    }
+
+    Widget messengerHost(Widget home) => MaterialApp(
+      scaffoldMessengerKey: AppState.scaffoldMessengerKey,
+      localizationsDelegates: betterKeepLocalizationDelegates,
+      supportedLocales: betterKeepSupportedLocales,
+      home: home,
+    );
+
+    for (final locked in [false, true]) {
+      testWidgets(
+        'a recording ${locked ? 'that cannot be deleted keeps' : 'is deleted with'} its links',
+        (tester) async {
+          tester.view.physicalSize = const Size(900, 1200);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          final note = Note(
+            title: 'Log',
+            content: _content('Log', [
+              {
+                'insert': 'spoken',
+                'attributes': {'link': 'audio://0'},
+              },
+              {'insert': '\n'},
+            ]),
+            attachments: [
+              NoteAttachment.audio(NoteRecording(src: '/missing.m4a')),
+            ],
+          );
+          mockAudioPlayers(tester);
+          await tester.runAsync(() => note.save());
+          await tester.pumpWidget(messengerHost(NoteEditor(note: note)));
+          await settle(tester, () => false, rounds: 20);
+          if (locked) {
+            await tester.runAsync(() => db.update('note', {'locked': 1}));
+          }
+
+          tester
+              .widget<NoteAudioPlayer>(find.byType(NoteAudioPlayer))
+              .onDelete!();
+          await settle(tester, () => false, rounds: 10);
+          final text = jsonEncode(
+            editorController(tester).document.toDelta().toJson(),
+          );
+          expect(text.contains('audio://0'), locked);
+          expect(note.recordings, hasLength(locked ? 1 : 0));
+          expect(
+            find.text('Error saving note'),
+            locked ? findsOneWidget : findsNothing,
+          );
+
+          if (locked) {
+            ScaffoldMessenger.of(tester.element(find.byType(NoteEditor)))
+                .removeCurrentSnackBar();
+            await tester.pump();
+            tester
+                .widget<NoteAudioPlayer>(find.byType(NoteAudioPlayer))
+                .onUpdate!(NoteRecording(src: '/missing.m4a', title: 'New'));
+            await settle(tester, () => false, rounds: 10);
+            expect(note.recordings.single.title, isNull);
+            expect(find.text('Error saving note'), findsOneWidget);
+          }
+          await tester.pumpWidget(const SizedBox());
+          await settle(tester, () => false, rounds: 5);
+        },
+      );
+
+      testWidgets(
+        'the viewer ${locked ? 'stays open when an image cannot be' : 'closes once its image is'} deleted',
+        (tester) async {
+          final image = NoteImage(
+            src: '/missing.jpg',
+            size: 4,
+            index: 0,
+            aspectRatio: '1:1',
+            lastModified: '2026-07-20T00:00:00.000Z',
+          );
+          final note = Note(
+            title: 'Log',
+            content: _content('Log', _doc(['base'])),
+            attachments: [NoteAttachment.image(image)],
+          );
+          await tester.runAsync(() => note.save());
+          await tester.pumpWidget(messengerHost(const SizedBox()));
+          final navigator = tester.state<NavigatorState>(
+            find.byType(Navigator),
+          );
+          unawaited(
+            navigator.push(
+              MaterialPageRoute<void>(
+                builder: (_) => ImageViewer(note: note, image: image),
+              ),
+            ),
+          );
+          await settle(tester, () => false, rounds: 10);
+          if (locked) {
+            await tester.runAsync(() => db.update('note', {'locked': 1}));
+          }
+          await tester.tap(find.byIcon(Icons.delete));
+          await settle(tester, () => false, rounds: 10);
+          await tester.tap(find.text('Delete').last);
+          await settle(tester, () => false, rounds: 20);
+          expect(note.images, hasLength(locked ? 1 : 0));
+          expect(
+            find.byType(ImageViewer),
+            locked ? findsOneWidget : findsNothing,
+          );
+          expect(
+            find.text('Error saving note'),
+            locked ? findsOneWidget : findsNothing,
+          );
+          await tester.pumpWidget(const SizedBox());
+          await settle(tester, () => false, rounds: 5);
+        },
+      );
+    }
+
+    testWidgets('leaving the viewer during a delete keeps the page below', (
+      tester,
+    ) async {
+      final image = NoteImage(
+        src: '/missing.jpg',
+        size: 4,
+        index: 0,
+        aspectRatio: '1:1',
+        lastModified: '2026-07-20T00:00:00.000Z',
+      );
+      final note = Note(
+        title: 'Log',
+        content: _content('Log', _doc(['base'])),
+        attachments: [NoteAttachment.image(image)],
+      );
+      await tester.runAsync(() => note.save());
+      await tester.pumpWidget(messengerHost(const Text('home')));
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      for (final page in [
+        const Text('below'),
+        ImageViewer(note: note, image: image),
+      ]) {
+        unawaited(
+          navigator.push(MaterialPageRoute<void>(builder: (_) => page)),
+        );
+        await settle(tester, () => false, rounds: 10);
+      }
+      await tester.tap(find.byIcon(Icons.delete));
+      await settle(tester, () => false, rounds: 10);
+      // Nothing reaches the database before the next [settle].
+      await tester.tap(find.text('Delete').last);
+      await tester.pump();
+      navigator.pop();
+      // The clock stands still, so the viewer is leaving but still mounted.
+      for (var i = 0; i < 200 && note.images.isNotEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump();
+      }
+      expect(find.byType(ImageViewer), findsOneWidget);
+      await settle(tester, () => false, rounds: 20);
+      expect(note.images, isEmpty);
+      expect(find.text('below'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await settle(tester, () => false, rounds: 5);
+    });
+
+    testWidgets('the editor reports metadata that could not be stored', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(900, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final note = Note(title: 'Log', content: _content('Log', _doc(['a'])));
+      await tester.runAsync(() => note.save());
+      await tester.pumpWidget(messengerHost(NoteEditor(note: note)));
+      await settle(tester, () => false, rounds: 20);
+      await tester.runAsync(
+        () => db.update('note', {'sync_id': 'replacement'}),
+      );
+      tester
+          .widget<NoteEditorOverflowMenu>(find.byType(NoteEditorOverflowMenu))
+          .onArchivedChanged(true);
+      await settle(tester, () => false, rounds: 10);
+      expect(note.archived, isFalse);
+      expect(find.text('Failed to save the note'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await settle(tester, () => false, rounds: 5);
     });
 
     testWidgets('a stale note instance cannot overwrite stored edits', (
